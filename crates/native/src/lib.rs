@@ -1,13 +1,24 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
+#[cfg(target_os = "linux")]
 mod ffi;
+#[cfg(target_os = "linux")]
 mod mapping;
+#[cfg(target_os = "linux")]
 mod output;
+#[cfg(target_os = "windows")]
+mod windows;
 
+#[cfg(target_os = "linux")]
 pub use ffi::{Hotkey, Monitor, Node, Session};
+#[cfg(target_os = "linux")]
 pub use mapping::Capture;
+#[cfg(target_os = "linux")]
 pub use output::Output;
+#[cfg(target_os = "windows")]
+pub use windows::{Capture, Monitor, Node, Output, Session, enumerate, monotonic_ms, supervise};
 
+#[cfg(target_os = "linux")]
 pub fn enumerate(session: Option<&Session>) -> std::io::Result<Vec<Node>> {
     let mut devices: Vec<Node> = Vec::new();
     for node in ffi::list(session)? {

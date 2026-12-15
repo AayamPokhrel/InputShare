@@ -1,10 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use inputshare_core::{Access, Device, DeviceId, DeviceKind, MAX_DEVICES};
-use inputshare_native::{Hotkey, Node, Session, enumerate};
+#[cfg(target_os = "linux")]
+use inputshare_native::Hotkey;
+use inputshare_native::{Node, Session, enumerate};
 use std::collections::BTreeMap;
 
 pub struct Devices {
     pub nodes: BTreeMap<DeviceId, Node>,
+    #[cfg(target_os = "linux")]
     shortcuts: Vec<Hotkey>,
     next: DeviceId,
 }
@@ -14,6 +17,7 @@ impl Devices {
         let start = getrandom::u32().map_err(|_| anyhow::anyhow!("random ID unavailable"))?;
         Ok(Self {
             nodes: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
             shortcuts: Vec::new(),
             next: start % 800000 + 100000,
         })
@@ -45,13 +49,25 @@ impl Devices {
         }
         ensure!(current.len() <= MAX_DEVICES, "too many input devices");
         self.nodes = current;
+        #[cfg(target_os = "linux")]
         if !self.shortcuts.is_empty() {
             self.arm_shortcuts()?;
+        }
+        #[cfg(target_os = "windows")]
+        if session.is_some() {
+            // The session owns a single desktop-wide hotkey. Re-check the
+            // recovery device on every inventory change, even before arming.
+            ensure!(
+                rows.iter()
+                    .any(|d| d.kind == DeviceKind::Keyboard && d.access == Access::Unsupported),
+                "A local physical keyboard is required for Ctrl+Alt+Esc"
+            );
         }
         rows.sort_by_key(|d| d.id);
         Ok(rows)
     }
 
+    #[cfg(target_os = "linux")]
     pub fn arm_shortcuts(&mut self) -> Result<()> {
         self.shortcuts = self
             .nodes
@@ -66,6 +82,7 @@ impl Devices {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     pub fn check_shortcuts(&self) -> Result<()> {
         for key in &self.shortcuts {
             ensure!(!key.pressed()?, "Emergency stop");

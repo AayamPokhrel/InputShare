@@ -10,6 +10,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::*;
 
 pub use inputshare_protocol::PORT;
 
@@ -35,6 +39,21 @@ pub enum Command {
     },
     Stop,
     Quit,
+    Configure(Preferences),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preferences {
+    pub name: String,
+    pub theme: Theme,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +74,7 @@ pub enum State {
 pub struct Snapshot {
     pub state: State,
     pub name: String,
+    pub preferences: Preferences,
     pub identity: String,
     pub paired: Option<String>,
     pub candidate: Option<String>,
@@ -166,6 +186,7 @@ pub fn row_label(row: &Row) -> &'static str {
         Stage::Private => match row.device.access {
             Access::Restricted => "Locked",
             Access::Unsupported => "Local only",
+            Access::Unconfirmed => "Interface",
             Access::Available => "Private",
         },
         Stage::Home => "Shared",

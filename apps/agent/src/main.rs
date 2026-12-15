@@ -1,27 +1,31 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod coordinator;
 mod identity;
 mod pool;
 mod worker;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use coordinator::Agent;
-use inputshare_ipc::{self as ipc, Command, Response, Snapshot, State};
+use inputshare_ipc::{self as ipc, Command, Listener, Response, Snapshot, State, Stream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::{interval, timeout};
 
-type Request = (Command, oneshot::Sender<Response>);
+type Request = (Command, oneshot::Sender<Response>, oneshot::Receiver<()>);
 
 async fn client(
-    mut stream: UnixStream,
+    mut stream: Stream,
     requests: mpsc::Sender<Request>,
     mut status: watch::Receiver<Snapshot>,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
     ipc::authorize(&stream)?;
     let command = timeout(Duration::from_secs(3), ipc::read(&mut stream)).await??;
+    #[cfg(target_os = "windows")]
+    ipc::authorize(&stream)?;
     if matches!(command, Command::Watch) {
         loop {
             let snapshot = status.borrow_and_update().clone();
@@ -39,16 +43,25 @@ async fn client(
     } else {
         drop(status);
         let (reply, result) = oneshot::channel();
+        let (completed, finished) = oneshot::channel();
         requests
-            .try_send((command, reply))
+            .try_send((command, reply, finished))
             .map_err(|_| anyhow::anyhow!("Command queue full"))?;
         ipc::write(&mut stream, &result.await?).await?;
+        #[cfg(target_os = "windows")]
+        {
+            // Keep the pipe alive until the client has consumed the response.
+            // Closing a server pipe immediately can discard unread output.
+            let mut closed = [0];
+            let _ = timeout(Duration::from_secs(2), stream.read(&mut closed)).await;
+        }
+        let _ = completed.send(());
     }
     Ok(())
 }
 
 async fn serve(
-    listener: UnixListener,
+    listener: Listener,
     requests: mpsc::Sender<Request>,
     status: watch::Receiver<Snapshot>,
 ) -> Result<()> {
@@ -66,6 +79,22 @@ async fn serve(
     }
 }
 
+async fn shutdown_signal() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+    }
+    #[cfg(target_os = "windows")]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let (listener, _lock) = ipc::listen()?;
@@ -75,29 +104,29 @@ async fn main() -> Result<()> {
     let mut server = tokio::spawn(serve(listener, send, subscribe));
     let mut timer = interval(Duration::from_millis(250));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     let mut idle = Instant::now();
     let stay = std::env::args_os().any(|arg| arg == "--stay");
-    loop {
+    let result = loop {
         let change = tokio::select! {
-            _ = interrupt.recv() => break,
-            _ = terminate.recv() => break,
-            done = &mut server => return done?,
-            Some((cmd, reply)) = requests.recv() => {
+            signal = &mut shutdown => break signal,
+            done = &mut server => break done.unwrap_or_else(|error| Err(error.into())),
+            Some((cmd, reply, finished)) = requests.recv() => {
                 idle = Instant::now();
                 let quit = matches!(cmd, Command::Quit);
-                let response = agent.command(cmd).map(|()|agent.snapshot()).map_err(|e|format!("{e:#}"));
+                let outcome = agent.command(cmd).await;
+                let response = outcome.map(|()|agent.snapshot()).map_err(|e|format!("{e:#}"));
                 let _ = reply.send(response);
                 if quit {
-                    tokio::task::yield_now().await;
-                    break;
+                    let _ = timeout(Duration::from_secs(3), finished).await;
+                    break Ok(());
                 }
                 Ok(true)
             }
             _ = timer.tick() => {
                 if publish.receiver_count() > 1 || !agent.idle() { idle = Instant::now(); }
-                if !stay && idle.elapsed() > Duration::from_secs(60) { break; }
+                if !stay && idle.elapsed() > Duration::from_secs(60) { break Ok(()); }
                 agent.check().map(|()| false)
             }
             event = agent.next() => event,
@@ -106,11 +135,12 @@ async fn main() -> Result<()> {
             Ok(false) => continue,
             Ok(true) => {}
             Err(e) => {
-                ensure!(
-                    publish.borrow().state != State::Starting,
-                    "Cannot start input helper: {e:#}"
-                );
-                agent.reset(format!("{e:#}"))?;
+                if publish.borrow().state == State::Starting {
+                    break Err(e.context("Cannot start input helper"));
+                }
+                if let Err(error) = agent.reset(format!("{e:#}")).await {
+                    break Err(error);
+                }
             }
         }
         publish.send_if_modified(|last| {
@@ -122,6 +152,8 @@ async fn main() -> Result<()> {
                 true
             }
         });
-    }
-    Ok(())
+    };
+    let stopped = agent.shutdown().await;
+    server.abort();
+    result.and(stopped)
 }

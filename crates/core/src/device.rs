@@ -34,6 +34,8 @@ pub enum Access {
     Available,
     Restricted,
     Unsupported,
+    /// The interface may exist even when no peripheral is attached.
+    Unconfirmed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

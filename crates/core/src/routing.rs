@@ -79,7 +79,7 @@ impl Row {
     }
 
     pub fn accepts(&self, route: Route) -> bool {
-        self.route() == route && matches!(self.stage, Stage::Ready | Stage::Forwarding)
+        self.route() == route && self.stage == Stage::Forwarding
     }
 }
 
@@ -110,6 +110,8 @@ mod tests {
         let second = row.prepare().unwrap();
         row.stage = Stage::Ready;
         assert!(!row.accepts(first));
+        assert!(!row.accepts(second));
+        row.stage = Stage::Forwarding;
         assert!(row.accepts(second));
     }
 }

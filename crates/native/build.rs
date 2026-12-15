@@ -1,7 +1,37 @@
 use std::env;
 
 fn main() {
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+    let target = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target == "windows" {
+        println!("cargo:rerun-if-changed=c");
+        assert_eq!(
+            env::var("CARGO_CFG_TARGET_ENV").as_deref(),
+            Ok("msvc"),
+            "The Windows native backend requires MSVC and the Windows SDK"
+        );
+        let mut build = cc::Build::new();
+        build
+            .std("c17")
+            .include("c/include")
+            .include("c/windows")
+            .define("UNICODE", None)
+            .define("_UNICODE", None)
+            .define("_WIN32_WINNT", "0x0A00")
+            .flag_if_supported("/W4")
+            .flag_if_supported("/guard:cf");
+        for file in ["discovery", "session", "output", "supervisor"] {
+            build.file(format!("c/windows/{file}.c"));
+        }
+        build.compile("inputshare_windows");
+        for lib in [
+            "user32", "setupapi", "cfgmgr32", "hid", "wtsapi32", "advapi32", "shell32", "powrprof",
+            "uuid",
+        ] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+        return;
+    }
+    if target != "linux" {
         return;
     }
     println!("cargo:rerun-if-changed=c");

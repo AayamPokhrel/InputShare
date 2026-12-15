@@ -26,6 +26,7 @@ pub struct Agent {
     candidate: Option<Vec<u8>>,
     verify_until: Option<Instant>,
     pulses: VecDeque<(u64, u64, Instant)>,
+    early_reports: VecDeque<(Report, Instant)>,
     last_ack: u64,
     peer_pulse: u64,
 }
@@ -34,8 +35,17 @@ impl Agent {
     pub async fn start(store: Store) -> Result<Self> {
         let mut worker = Worker::launch(false)?;
         let first = tokio::time::timeout(Duration::from_secs(4), worker.next()).await??;
-        let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-        let mut agent = Self::new(store, worker, display_name(&name, "Linux"));
+        #[cfg(target_os = "linux")]
+        let name = display_name(
+            &std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default(),
+            "Linux",
+        );
+        #[cfg(target_os = "windows")]
+        let name = display_name(
+            &std::env::var("COMPUTERNAME").unwrap_or_default(),
+            "Windows",
+        );
+        let mut agent = Self::new(store, worker, name);
         agent.event(first)?;
         Ok(agent)
     }
@@ -44,7 +54,7 @@ impl Agent {
         Self {
             store,
             worker,
-            name,
+                name,
             pool: Pool::default(),
             link: None,
             jobs: JoinSet::new(),
@@ -54,15 +64,21 @@ impl Agent {
             candidate: None,
             verify_until: None,
             pulses: VecDeque::new(),
+            early_reports: VecDeque::new(),
             last_ack: 0,
             peer_pulse: 0,
         }
     }
 
+    fn display_name(&self) -> String {
+        display_name(&self.store.preferences.name, &self.name)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             state: self.state,
-            name: self.name.clone(),
+            name: self.display_name(),
+            preferences: self.store.preferences.clone(),
             identity: fingerprint(&self.store.identity.cert),
             paired: self.store.pin.as_deref().map(fingerprint),
             candidate: self.candidate.as_deref().map(fingerprint),
@@ -79,18 +95,31 @@ impl Agent {
         self.candidate = None;
         self.verify_until = None;
         self.pulses.clear();
+        self.early_reports.clear();
         self.last_ack = 0;
         self.peer_pulse = 0;
         self.pool = Pool::default();
-        let _ = self.worker.send(Action::Stop);
+        self.state = State::Starting;
     }
 
-    pub fn reset(&mut self, reason: String) -> Result<()> {
-        self.close();
-        self.notice = reason;
-        self.state = State::Starting;
+    pub async fn reset(&mut self, reason: String) -> Result<()> {
+        let armed = self.link.is_some();
+        let release = self.shutdown().await;
+        self.notice = match release {
+            Err(e) if armed => format!("{reason}. Release unconfirmed. {e:#}"),
+            _ => reason,
+        };
         self.worker = Worker::launch(false)?;
+        let first = tokio::time::timeout(Duration::from_secs(4), self.worker.next()).await??;
+        self.event(first)?;
         Ok(())
+    }
+
+    pub async fn shutdown(&mut self) -> Result<()> {
+        // Dropping the connection invalidates every revision without waiting
+        // on the network. Retain the helper until it has released its inputs.
+        self.close();
+        self.worker.shutdown().await
     }
 
     pub fn idle(&self) -> bool {
@@ -104,14 +133,24 @@ impl Agent {
             .send(Message::Control(message))
     }
 
-    pub fn command(&mut self, cmd: Command) -> Result<()> {
+    pub async fn command(&mut self, cmd: Command) -> Result<()> {
         match cmd {
             Command::Status | Command::Watch => return Ok(()),
-            Command::Quit => self.close(),
-            Command::Stop => self.reset("Sharing stopped".into())?,
+            Command::Configure(preferences) => {
+                ensure!(self.idle(), "Stop sharing before changing settings");
+                self.store.configure(preferences)?;
+            }
+            Command::Quit => return self.shutdown().await,
+            Command::Stop => self.reset("Sharing stopped".into()).await?,
             Command::Forget => {
-                self.reset("Pairing removed".into())?;
-                self.store.forget()?;
+                let result = self.store.forget();
+                let reason = if result.is_ok() {
+                    "Pairing removed"
+                } else {
+                    "Sharing stopped"
+                };
+                self.reset(reason.into()).await?;
+                result?;
             }
             Command::Pair { addr, listen } => {
                 ensure!(
@@ -196,7 +235,7 @@ impl Agent {
                 );
                 let pin = self.store.pin.clone().context("Pair a computer first")?;
                 let identity = self.store.identity.clone();
-                let hello = self.pool.hello(self.name.clone());
+                let hello = self.pool.hello(self.display_name());
                 self.jobs.spawn(async move {
                     let (link, hello) =
                         inputshare_transport::open(&identity, &pin, addr, listen, hello).await?;
@@ -285,15 +324,27 @@ impl Agent {
             Event::Inventory(devices) => {
                 if self.state == State::Unlocking {
                     ensure!(
-                        devices.iter().any(
-                            |d| d.kind == DeviceKind::Keyboard && d.access == Access::Available
-                        ),
-                        "No accessible emergency keyboard. Install the helper and authorize input."
+                        devices.iter().any(|d| {
+                            d.kind == DeviceKind::Keyboard
+                                && (d.access == Access::Available
+                                    || (cfg!(target_os = "windows")
+                                        && d.access == Access::Unsupported))
+                        }),
+                        "No accessible physical emergency keyboard for Ctrl+Alt+Esc"
                     );
                     self.state = State::Unlocked;
-                    self.notice = "Choose devices to share. Hold Ctrl+Alt+Esc to stop.".into();
+                    self.notice = if cfg!(target_os = "windows") {
+                        "Windows devices stay local. Receiving is enabled; Ctrl+Alt+Esc stops sharing."
+                    } else {
+                        "Choose devices to share. Hold Ctrl+Alt+Esc to stop."
+                    }
+                    .into();
                 } else if self.state == State::Starting {
                     self.state = State::Idle;
+                    #[cfg(target_os = "windows")]
+                    if self.notice.is_empty() {
+                        self.notice = "Windows devices are local-only; exclusive capture requires a signed filter driver.".into();
+                    }
                 }
                 self.pool.inventory(devices)?;
             }
@@ -367,20 +418,33 @@ impl Agent {
             .context("Expired peer data")
     }
 
+    fn inject(&self, report: Report) -> Result<()> {
+        self.fresh(report.pulse)?;
+        self.worker
+            .send(Action::Inject(report.route, report.events))
+    }
+
     fn incoming(&mut self, message: Message) -> Result<bool> {
         let c = match message {
             Message::Input(report) => {
                 let row = self.pool.row(Side::Peer, report.route.id)?;
-                if !row.accepts(report.route) {
+                let awaiting_commit = row.stage == Stage::Ready && row.route() == report.route;
+                if !awaiting_commit && !row.accepts(report.route) {
                     return Ok(false);
                 }
                 ensure!(
                     valid_report(&report.events, row.device.kind),
                     "Invalid incoming report"
                 );
-                self.fresh(report.pulse)?;
-                self.worker
-                    .send(Action::Inject(report.route, report.events))?;
+                if awaiting_commit {
+                    // Independent QUIC streams can deliver input ahead of Active.
+                    // Never inject it until the host commits this exact revision.
+                    ensure!(self.early_reports.len() < 128, "Pending input queue full");
+                    self.fresh(report.pulse)?;
+                    self.early_reports.push_back((report, Instant::now()));
+                } else {
+                    self.inject(report)?;
+                }
                 return Ok(false);
             }
             Message::Control(c) => c,
@@ -415,10 +479,26 @@ impl Agent {
                 let row = self.pool.exact(Side::Peer, r)?;
                 ensure!(row.stage == Stage::Ready, "Unexpected route activation");
                 row.stage = Stage::Forwarding;
+                for _ in 0..self.early_reports.len() {
+                    let (report, queued) = self.early_reports.pop_front().unwrap();
+                    if report.route == r {
+                        ensure!(
+                            queued.elapsed() < inputshare_core::HEARTBEAT,
+                            "Stale pending input"
+                        );
+                        self.inject(report)?;
+                    } else {
+                        self.early_reports.push_back((report, queued));
+                    }
+                }
             }
             Control::Home(r) => {
                 let row = self.pool.exact(Side::Peer, r)?;
-                ensure!(row.accepts(r), "Unexpected route release");
+                ensure!(
+                    matches!(row.stage, Stage::Ready | Stage::Forwarding),
+                    "Unexpected route release"
+                );
+                self.early_reports.retain(|(report, _)| report.route != r);
                 self.worker.send(Action::Remove(r))?;
                 row.stage = Stage::Home;
             }
@@ -452,3 +532,6 @@ impl Agent {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "windows"))]
+#[path = "coordinator_windows_tests.rs"]
+mod windows_tests;

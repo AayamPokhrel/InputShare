@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use inputshare_core::{Route, Side};
+use inputshare_core::{Access, Route, Side};
 use inputshare_ipc::{
     self as ipc, Command, Response, Snapshot, State, address, request, row_id, row_label,
 };
@@ -8,7 +8,8 @@ use std::time::Duration;
 
 const HELP: &str = "InputShare
 
-  devices | status | watch
+  devices [--all]                   Include unconfirmed hardware interfaces
+  status | watch
   pair [host IP]                    Omit the IP on the listening computer
   trust <peer fingerprint>          Compare both screens first
   forget
@@ -22,6 +23,10 @@ const HELP: &str = "InputShare
 Default port 48736. Hold Ctrl+Alt+Esc on a physical keyboard to stop.";
 
 fn show(s: &Snapshot, details: bool) -> io::Result<()> {
+    display(s, details, false)
+}
+
+fn display(s: &Snapshot, details: bool, all: bool) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if details {
         writeln!(out, "{}  ·  {:?}", s.name, s.state)?;
@@ -39,7 +44,25 @@ fn show(s: &Snapshot, details: bool) -> io::Result<()> {
     if !s.notice.is_empty() {
         writeln!(out, "{}", s.notice)?;
     }
-    if s.rows.is_empty() {
+    let extra = s
+        .rows
+        .iter()
+        .filter(|r| r.device.access == Access::Unconfirmed)
+        .count();
+    if extra > 0 {
+        if all {
+            writeln!(
+                out,
+                "Interface rows may belong to an idle receiver or an auxiliary controller."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{extra} unconfirmed interfaces hidden. Use 'inputshare devices --all' to include them."
+            )?;
+        }
+    }
+    if s.rows.is_empty() || (!all && extra == s.rows.len()) {
         if s.state == State::Idle {
             writeln!(out, "No keyboards, mice or trackpads found.")?;
         }
@@ -51,6 +74,9 @@ fn show(s: &Snapshot, details: bool) -> io::Result<()> {
         "ID", "KIND", "BUS", "HOST", "TARGET", "STATE"
     )?;
     for r in &s.rows {
+        if !all && r.device.access == Access::Unconfirmed {
+            continue;
+        }
         writeln!(
             out,
             "{:<10} {:<10} {:<10} {:<9} {:<9} {:<12} {}",
@@ -135,7 +161,7 @@ async fn run() -> Result<()> {
             writeln!(io::stdout(), "{HELP}")?;
             return Ok(());
         }
-        [] | ["devices" | "status"] => Command::Status,
+        [] | ["devices" | "status"] | ["devices", "--all"] => Command::Status,
         ["watch"] => return watch(None).await,
         ["pair"] | ["pair", _] => {
             wait = Some(State::Verify);
@@ -208,7 +234,7 @@ async fn run() -> Result<()> {
             _ = tokio::signal::ctrl_c() => { request(Command::Stop).await?; }
         }
     } else {
-        show(&state, words == ["status"])?;
+        display(&state, words == ["status"], words == ["devices", "--all"])?;
     }
     Ok(())
 }

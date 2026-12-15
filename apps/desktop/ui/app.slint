@@ -1,8 +1,9 @@
-import { Palette, LineEdit, AboutSlint, ListView } from "std-widgets.slint";
+import { Palette, LineEdit, AboutSlint, ListView, ComboBox } from "std-widgets.slint";
 import "../../../assets/fonts/Inter.ttf";
 
 global Theme {
-    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    private property <color> system-background: Palette.background;
+    out property <bool> dark: system-background.red < 128;
     out property <color> page: dark ? #171b24 : #f5f7fb;
     out property <color> panel: dark ? #212733 : #ffffff;
     out property <color> ink: dark ? #f0f3fa : #16223b;
@@ -142,6 +143,17 @@ export component App inherits Window {
     min-height: 570px;
 
     in property <string> local-name;
+    in property <string> custom-name;
+    in property <int> appearance;
+    private property <bool> settings;
+    private property <string> edit-name;
+    private property <int> edit-appearance;
+    callback save-settings(string, int);
+    changed appearance => {
+        Palette.color-scheme = appearance == 1 ? ColorScheme.light
+            : appearance == 2 ? ColorScheme.dark : ColorScheme.unknown;
+    }
+    changed phase => { if (!root.idle) { root.settings = false; } }
     in property <string> peer-name;
     in property <string> local-ip;
     in property <string> phase: "Starting";
@@ -150,7 +162,12 @@ export component App inherits Window {
     in property <string> notice;
     in-out property <string> error;
     in property <bool> paired;
+    in property <bool> receive-only;
     in property <[Peripheral]> devices;
+    in property <[Peripheral]> all-devices;
+    in-out property <bool> show-interfaces;
+    private property <[Peripheral]> rows: show-interfaces ? all-devices : devices;
+    private property <int> extras: max(0, all-devices.length - devices.length);
     in-out property <string> address;
     private property <bool> connected: phase == "Connected";
     private property <bool> unlocked: phase == "Unlocked";
@@ -161,7 +178,7 @@ export component App inherits Window {
 
     VerticalLayout {
         Rectangle {
-            height: 70px;
+            height: 60px;
             background: Theme.panel;
             Rectangle { height: 1px; y: parent.height - 1px; background: Theme.line; }
             HorizontalLayout {
@@ -173,6 +190,14 @@ export component App inherits Window {
                 Rectangle { width: 6px; height: 6px; y: (parent.height - self.height) / 2; border-radius: 3px;
                     background: root.connected ? Theme.green : Theme.muted; }
                 Muted { text: root.idle ? "Local" : root.phase; color: root.connected ? Theme.green : Theme.muted; }
+                if root.idle : KeyButton {
+                    y: (parent.height - self.height) / 2; text: "Settings";
+                    clicked => {
+                        root.edit-name = root.custom-name;
+                        root.edit-appearance = root.appearance;
+                        root.settings = !root.settings;
+                    }
+                }
                 KeyButton { y: (parent.height - self.height) / 2; text: "About"; clicked => { root.about(); } }
                 KeyButton { y: (parent.height - self.height) / 2;
                     text: root.connected ? "Stop sharing" : "Stop";
@@ -184,17 +209,43 @@ export component App inherits Window {
         }
 
         VerticalLayout {
-            padding-left: 26px; padding-right: 26px; padding-top: 22px; padding-bottom: 18px;
-            spacing: 12px;
+            padding-left: 26px; padding-right: 26px; padding-top: 16px; padding-bottom: 14px;
+            spacing: 10px;
             Rectangle {
-                height: root.verify ? 224px : root.connected ? 92px : 151px;
+                height: root.verify ? 225px : root.connected ? 76px : 131px;
                 border-radius: 13px;
                 border-width: 1px; border-color: Theme.line;
                 background: Theme.panel;
-                VerticalLayout {
+                if root.settings : VerticalLayout {
+                    padding: 18px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 6px;
+                            Muted { text: "Computer name"; }
+                            LineEdit { text <=> root.edit-name; placeholder-text: "Use system name"; }
+                        }
+                        VerticalLayout {
+                            width: 186px; spacing: 6px;
+                            Muted { text: "Appearance"; }
+                            ComboBox { model: ["System", "Light", "Dark"]; current-index <=> root.edit-appearance; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Muted { text: "Your paired computer sees this name."; }
+                        KeyButton { text: "Cancel"; clicked => { root.settings = false; } }
+                        KeyButton {
+                            text: "Save"; primary: true;
+                            clicked => { root.save-settings(root.edit-name, root.edit-appearance); root.settings = false; }
+                        }
+                    }
+                }
+                if !root.settings : VerticalLayout {
                     padding-left: 20px; padding-right: 20px;
                     HorizontalLayout {
-                        height: 88px;
+                        height: 74px;
                         spacing: 20px;
                         Computer { name: root.local-name; caption: "This computer" + (root.local-ip == "" ? "" : "   ·   " + root.local-ip); live: true; }
                         Image {
@@ -212,11 +263,11 @@ export component App inherits Window {
                         padding-top: 10px; padding-bottom: 12px; spacing: 6px;
                         HorizontalLayout {
                             Muted { text: "This computer"; width: 128px; }
-                            Label { text: root.my-pin; font-size: 13px; }
+                            Text { text: root.my-pin; font-size: 14px; color: Theme.ink; }
                         }
                         HorizontalLayout {
                             Muted { text: "Other computer"; width: 128px; }
-                            Label { text: root.peer-pin; font-size: 13px; }
+                            Text { text: root.peer-pin; font-size: 14px; color: Theme.ink; }
                         }
                         HorizontalLayout {
                             Muted { text: "Check that both fingerprints match the other screen."; }
@@ -224,14 +275,15 @@ export component App inherits Window {
                         }
                     }
                     if (!root.connected && !root.verify) : HorizontalLayout {
-                        height: 60px;
+                        height: 54px;
                         spacing: 10px;
                         if (root.idle && root.paired) : Muted { text: "Input access is off."; }
                         if (root.idle && root.paired) : KeyButton { y: (parent.height - self.height) / 2;
                             text: "Forget peer"; clicked => { root.action("forget", ""); }
                         }
                         if (root.idle && root.paired) : KeyButton { y: (parent.height - self.height) / 2;
-                            text: "Unlock input"; primary: true; clicked => { root.action("unlock", ""); }
+                            text: root.receive-only ? "Enable receiving" : "Unlock input";
+                            primary: true; clicked => { root.action("unlock", ""); }
                         }
                         if ((root.idle && !root.paired) || root.unlocked) : KeyButton { y: (parent.height - self.height) / 2;
                             text: root.unlocked ? "Listen for peer" : "Wait for pairing";
@@ -260,14 +312,19 @@ export component App inherits Window {
                 spacing: 10px;
                 Label { text: "Peripherals"; font-size: 18px; font-weight: 650; horizontal-stretch: 0; }
                 Muted { text: root.devices.length + (root.devices.length == 1 ? " device" : " devices"); }
-                if root.connected : Muted { text: "Both computers can change targets"; horizontal-alignment: right; }
+                if root.connected && root.extras == 0 : Muted { text: "Both computers can change targets"; horizontal-alignment: right; }
+                if root.extras > 0 : KeyButton {
+                    y: (parent.height - self.height) / 2;
+                    text: root.show-interfaces ? "Hide extra interfaces" : "Show extra interfaces (" + root.extras + ")";
+                    clicked => { root.show-interfaces = !root.show-interfaces; }
+                }
             }
             Rectangle {
                 background: Theme.panel; border-radius: 12px; border-color: Theme.line; border-width: 1px;
                 VerticalLayout {
                     padding: 1px;
                     HorizontalLayout {
-                        height: 42px;
+                        height: 36px;
                         padding-left: 18px; padding-right: 22px; spacing: 10px;
                         Muted { text: "Device"; }
                         Muted { text: "Connected to"; width: 125px; }
@@ -276,10 +333,10 @@ export component App inherits Window {
                         Muted { text: ""; width: 132px; }
                     }
                     Rectangle { height: 1px; background: Theme.line; }
-                    if root.devices.length == 0 : Muted { text: root.phase == "Starting" ? "Finding devices…" : "No peripherals available"; horizontal-alignment: center; }
-                    if root.devices.length > 0 : ListView {
-                        for item in root.devices : Rectangle {
-                            height: 76px;
+                    if root.rows.length == 0 : Muted { text: root.phase == "Starting" ? "Finding devices…" : "No peripherals available"; horizontal-alignment: center; }
+                    if root.rows.length > 0 : ListView {
+                        for item in root.rows : Rectangle {
+                            height: 62px;
                             Rectangle { height: 1px; background: Theme.line; y: parent.height - 1px; }
                             HorizontalLayout {
                                 padding-left: 18px; padding-right: 22px; spacing: 10px;
@@ -321,6 +378,7 @@ export component App inherits Window {
                 text: root.error != "" ? root.error
                     : root.unlocked ? "Listening or connecting allows the paired computer to send input here."
                     : root.verify ? "Stop if either fingerprint differs."
+                    : root.show-interfaces && root.idle ? "Extra interfaces can belong to an idle wireless receiver or an internal controller."
                     : root.idle && root.notice != "" ? root.notice
                     : root.connected && root.notice != "" ? root.notice
                     : root.connected ? "Choose a target for each shared device."
@@ -329,7 +387,7 @@ export component App inherits Window {
         }
 
         Rectangle {
-            height: 55px;
+            height: 50px;
             background: Theme.panel;
             Rectangle { height: 1px; background: Theme.line; y: 0; }
             HorizontalLayout {

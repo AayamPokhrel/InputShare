@@ -10,7 +10,7 @@ inputshare-ipc.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 if-addrs = "0.16"
-slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "system-tray"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "system-tray", "accessibility"] }
 
 [build-dependencies]
 slint-build = "=1.19.1"

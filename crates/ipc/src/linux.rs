@@ -10,6 +10,9 @@ use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{sleep, timeout};
 
+pub type Listener = UnixListener;
+pub type Stream = UnixStream;
+
 pub fn private_directory(path: &Path) -> Result<()> {
     ensure!(path.is_absolute(), "expected an absolute directory");
     std::fs::DirBuilder::new()

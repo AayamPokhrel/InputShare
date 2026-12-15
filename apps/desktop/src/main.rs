@@ -1,7 +1,9 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use anyhow::{Context, Result, bail};
 use inputshare_core::{Access, Row, Side, Stage};
-use inputshare_ipc::{self as ipc, Command, Snapshot, State, address, row_id, row_label};
-use slint::{ComponentHandle, ModelRc, SharedString};
+use inputshare_ipc::{self as ipc, Command, Preferences, Snapshot, State, Theme as Appearance, address, row_id, row_label};
+use slint::{ComponentHandle, SharedString};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -9,10 +11,15 @@ slint::include_modules!();
 
 fn formatted(pin: &str) -> SharedString {
     pin.as_bytes()
-        .chunks(8)
-        .filter_map(|b| std::str::from_utf8(b).ok())
+        .chunks(32)
+        .map(|line| {
+            line.chunks(8)
+                .filter_map(|b| std::str::from_utf8(b).ok())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join("\n")
         .into()
 }
 
@@ -49,6 +56,12 @@ fn device(row: &Row, state: &Snapshot) -> Peripheral {
 
 fn render(app: &App, state: &Snapshot) {
     app.set_local_name(state.name.as_str().into());
+    app.set_custom_name(state.preferences.name.as_str().into());
+    app.set_appearance(match state.preferences.theme {
+        Appearance::System => 0,
+        Appearance::Light => 1,
+        Appearance::Dark => 2,
+    });
     let peer = if let Some(name) = &state.peer {
         name.clone()
     } else if let Some(pin) = state.candidate.as_ref().or(state.paired.as_ref()) {
@@ -59,7 +72,7 @@ fn render(app: &App, state: &Snapshot) {
             } else {
                 "Verify"
             },
-            &pin[..8]
+            pin.get(..8).unwrap_or(pin)
         )
     } else {
         "Not paired".into()
@@ -71,14 +84,19 @@ fn render(app: &App, state: &Snapshot) {
     app.set_phase(format!("{:?}", state.state).into());
     app.set_notice(state.notice.as_str().into());
     app.set_error("".into());
-    app.set_devices(ModelRc::from(
-        state
-            .rows
-            .iter()
-            .map(|r| device(r, state))
-            .collect::<Vec<_>>()
-            .as_slice(),
-    ));
+    let (visible, extra): (Vec<_>, Vec<_>) = state
+        .rows
+        .iter()
+        .partition(|r| r.device.access != Access::Unconfirmed);
+    let mut rows: Vec<_> = visible.into_iter().map(|r| device(r, state)).collect();
+    app.set_devices(rows.as_slice().into());
+    if extra.is_empty() {
+        app.set_show_interfaces(false);
+        app.set_all_devices(Default::default());
+    } else {
+        rows.extend(extra.into_iter().map(|r| device(r, state)));
+        app.set_all_devices(rows.as_slice().into());
+    }
 }
 
 fn command(state: &Snapshot, action: &str, param: &str) -> Result<Command> {
@@ -102,6 +120,9 @@ fn command(state: &Snapshot, action: &str, param: &str) -> Result<Command> {
                 .iter()
                 .find(|row| row_id(row) == param)
                 .context("Device disconnected")?;
+            if !device(row, state).available {
+                bail!("This device has no available action");
+            }
             if row.stage == Stage::Private || state.state == State::Unlocked {
                 Command::Share(row.device.id, row.stage == Stage::Private)
             } else {
@@ -165,10 +186,13 @@ fn connect(ui: slint::Weak<App>, current: Current, mut rx: mpsc::Receiver<Comman
                     item = rx.recv() => {
                         let Some(cmd) = item else { break };
                         let quit = matches!(cmd,Command::Quit);
-                        if let Err(e) = ipc::request(cmd).await { error(&ui,e); }
-                        if quit {
-                            let _ = slint::quit_event_loop();
-                            break;
+                        match ipc::request(cmd).await {
+                            Ok(_) if quit => {
+                                let _ = slint::quit_event_loop();
+                                break;
+                            }
+                            Err(e) => error(&ui, e),
+                            Ok(_) => {}
                         }
                     }
                 }
@@ -180,6 +204,7 @@ fn connect(ui: slint::Weak<App>, current: Current, mut rx: mpsc::Receiver<Comman
 
 fn main() -> Result<()> {
     let app = App::new()?;
+    app.set_receive_only(cfg!(target_os = "windows"));
     let about = About::new()?;
     about.set_version(env!("CARGO_PKG_VERSION").into());
     app.on_about(move || {
@@ -196,6 +221,21 @@ fn main() -> Result<()> {
     let current = Current::default();
     let (send, receive) = mpsc::channel(16);
     connect(app.as_weak(), current.clone(), receive)?;
+    let config = send.clone();
+    let ui = app.as_weak();
+    app.on_save_settings(move |name, index| {
+        let preferences = Preferences {
+            name: name.to_string(),
+            theme: match index {
+                1 => Appearance::Light,
+                2 => Appearance::Dark,
+                _ => Appearance::System,
+            },
+        };
+        if config.try_send(Command::Configure(preferences)).is_err() {
+            error(&ui, anyhow::anyhow!("Agent unavailable"));
+        }
+    });
     let ui = app.as_weak();
     app.on_action(move |name, param| {
         if name == "quit" && send.is_closed() {
@@ -243,4 +283,77 @@ fn main() -> Result<()> {
     let _ = tray.show();
     slint::run_event_loop()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inputshare_core::{Bus, Device, DeviceKind};
+
+    fn row(access: Access, host: Side) -> Row {
+        Row::new(
+            Device {
+                id: 7,
+                name: "Mouse".into(),
+                kind: DeviceKind::Mouse,
+                bus: Bus::Usb,
+                access,
+            },
+            host,
+        )
+    }
+
+    #[test]
+    fn both_fingerprint_lines_are_complete() {
+        let pin = "0123456789ABCDEF".repeat(4);
+        let display = formatted(&pin);
+        assert_eq!(display.lines().count(), 2);
+        assert_eq!(display.split_whitespace().collect::<String>(), pin);
+    }
+
+    #[test]
+    fn local_only_devices_never_offer_sharing() {
+        let state = Snapshot {
+            state: State::Unlocked,
+            ..Snapshot::default()
+        };
+        let model = device(&row(Access::Unsupported, Side::Local), &state);
+        assert_eq!(model.status, "Local only");
+        assert!(!model.available);
+        assert!(model.action.is_empty());
+    }
+
+    #[test]
+    fn remote_device_can_route_here_and_return_home() {
+        let mut state = Snapshot {
+            state: State::Connected,
+            ..Snapshot::default()
+        };
+        state.rows.push(row(Access::Available, Side::Peer));
+        assert_eq!(device(&state.rows[0], &state).action, "Use here");
+        assert!(matches!(
+            command(&state, "device", "R7").unwrap(),
+            Command::Route {
+                host: Side::Peer,
+                target: Side::Local,
+                ..
+            }
+        ));
+        state.rows[0].stage = Stage::Forwarding;
+        assert_eq!(device(&state.rows[0], &state).action, "Return home");
+        assert!(matches!(
+            command(&state, "device", "R7").unwrap(),
+            Command::Route {
+                host: Side::Peer,
+                target: Side::Peer,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn invalid_pairing_address_is_rejected() {
+        assert!(command(&Snapshot::default(), "pair", "not-an-address").is_err());
+        assert!(command(&Snapshot::default(), "trust", "").is_err());
+    }
 }

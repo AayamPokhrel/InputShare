@@ -1,13 +1,20 @@
 use anyhow::{Result, ensure};
 use inputshare_core::{HEARTBEAT, LEASE};
+#[cfg(target_os = "linux")]
 use rustix::time::{ClockId, clock_gettime};
 
 const TIMEOUT: u64 = LEASE.as_millis() as u64;
 pub const PERIOD: u64 = HEARTBEAT.as_millis() as u64;
 
+#[cfg(target_os = "linux")]
 pub fn now() -> u64 {
     let t = clock_gettime(ClockId::Boottime);
     t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
+}
+
+#[cfg(target_os = "windows")]
+pub fn now() -> u64 {
+    inputshare_native::monotonic_ms()
 }
 
 pub struct Lease {
