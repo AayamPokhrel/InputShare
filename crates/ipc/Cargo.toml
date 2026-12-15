@@ -1,0 +1,15 @@
+[package]
+name = "inputshare-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+inputshare-core.workspace = true
+inputshare-protocol.workspace = true
+serde.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true

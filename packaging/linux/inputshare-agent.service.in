@@ -1,0 +1,11 @@
+[Unit]
+Description=InputShare user agent
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+ExecStart=@PREFIX@/bin/inputshare-agent --stay
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

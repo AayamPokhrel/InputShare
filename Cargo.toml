@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/native",
+    "crates/protocol",
+    "crates/transport",
+    "crates/ipc",
+    "apps/helper",
+    "apps/agent",
+    "apps/cli",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+inputshare-core = { path = "crates/core" }
+inputshare-native = { path = "crates/native" }
+inputshare-protocol = { path = "crates/protocol" }
+inputshare-transport = { path = "crates/transport" }
+inputshare-ipc = { path = "crates/ipc" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+tokio = { version = "1", features = ["rt", "io-util", "net", "time", "macros", "sync"] }
+rustix = { version = "1", features = ["process", "event", "time", "thread"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true

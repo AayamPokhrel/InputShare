@@ -1,0 +1,344 @@
+import { Palette, LineEdit, AboutSlint, ListView } from "std-widgets.slint";
+import "../../../assets/fonts/Inter.ttf";
+
+global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> page: dark ? #171b24 : #f5f7fb;
+    out property <color> panel: dark ? #212733 : #ffffff;
+    out property <color> ink: dark ? #f0f3fa : #16223b;
+    out property <color> muted: dark ? #b2bdd1 : #596981;
+    out property <color> line: dark ? #343d4f : #dee4ef;
+    out property <color> accent: dark ? #acbaff : #334ac1;
+    out property <color> tint: dark ? #2d3654 : #edf1ff;
+    out property <color> green: dark ? #81dfc0 : #11765f;
+    out property <color> danger: dark ? #ffafa6 : #b12b35;
+}
+
+export struct Peripheral {
+    id: string, name: string, kind: string, bus: string, host: string, target: string,
+    status: string, action: string, forwarded: bool, available: bool,
+}
+
+component Label inherits Text {
+    color: Theme.ink;
+    horizontal-stretch: 1;
+    font-size: 14px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Muted inherits Label {
+    color: Theme.muted;
+    font-size: 13px;
+}
+
+component KeyButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 35px;
+    min-width: caption.preferred-width + 26px;
+    preferred-width: caption.preferred-width + 26px;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: keys.has-focus ? Theme.accent : primary && enabled ? #4057d3 : Theme.line;
+    background: primary && enabled ? (touch.pressed ? #253aa6 : touch.has-hover ? #3448bd : #4057d3)
+        : enabled && touch.has-hover ? Theme.tint : Theme.panel;
+    opacity: enabled ? 1 : 0.48;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: keys;
+    caption := Text {
+        text: root.text;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: root.primary && root.enabled ? white : root.danger ? Theme.danger : Theme.ink;
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { keys.focus(); root.clicked(); }
+    }
+}
+
+component Computer inherits Rectangle {
+    in property <string> name;
+    in property <string> caption;
+    in property <bool> live;
+    HorizontalLayout {
+        spacing: 14px;
+        Rectangle {
+            width: 42px;
+            height: 42px;
+            y: (parent.height - self.height)/2;
+            background: root.live ? Theme.tint : Theme.page;
+            border-radius: 11px;
+            Image {
+                source: @image-url("../../../assets/icons/laptop.svg");
+                width: 24px; height: 24px;
+                colorize: root.live ? Theme.accent : Theme.muted;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            Muted { text: root.caption; height: 18px; }
+            Label { text: root.name; font-size: 17px; font-weight: 650; height: 24px; }
+        }
+    }
+}
+
+export component Tray inherits SystemTrayIcon {
+    icon: @image-url("../../../assets/inputshare.svg");
+    tooltip: "InputShare";
+    callback open;
+    callback stop;
+    callback quit;
+    clicked => { open(); }
+    Menu {
+        MenuItem { title: "Open InputShare"; activated => { root.open(); } }
+        MenuItem { title: "Stop sharing"; activated => { root.stop(); } }
+        MenuSeparator {}
+        MenuItem { title: "Quit and release"; activated => { root.quit(); } }
+    }
+}
+
+export component About inherits Window {
+    title: "About InputShare";
+    background: Theme.panel;
+    preferred-width: 350px;
+    preferred-height: 218px;
+    in property <string> version;
+    VerticalLayout {
+        padding: 18px;
+        Label { text: "InputShare  " + root.version; font-weight: 650; horizontal-alignment: center; }
+        AboutSlint {}
+    }
+}
+
+export component App inherits Window {
+    title: "InputShare";
+    icon: @image-url("../../../assets/inputshare.svg");
+    default-font-family: "Inter";
+    default-font-size: 14px;
+    background: Theme.page;
+    preferred-width: 936px;
+    preferred-height: 668px;
+    min-width: 800px;
+    min-height: 570px;
+
+    in property <string> local-name;
+    in property <string> peer-name;
+    in property <string> local-ip;
+    in property <string> phase: "Starting";
+    in property <string> my-pin;
+    in property <string> peer-pin;
+    in property <string> notice;
+    in-out property <string> error;
+    in property <bool> paired;
+    in property <[Peripheral]> devices;
+    in-out property <string> address;
+    private property <bool> connected: phase == "Connected";
+    private property <bool> unlocked: phase == "Unlocked";
+    private property <bool> idle: phase == "Idle";
+    private property <bool> verify: phase == "Verify";
+    callback action(string, string);
+    callback about;
+
+    VerticalLayout {
+        Rectangle {
+            height: 70px;
+            background: Theme.panel;
+            Rectangle { height: 1px; y: parent.height - 1px; background: Theme.line; }
+            HorizontalLayout {
+                padding-left: 26px;
+                padding-right: 26px;
+                spacing: 12px;
+                Image { source: @image-url("../../../assets/inputshare.svg"); width: 34px; height: 34px; y: (parent.height - self.height) / 2; }
+                Label { text: "InputShare"; font-weight: 750; font-size: 21px; horizontal-stretch: 0; }
+                Rectangle { width: 6px; height: 6px; y: (parent.height - self.height) / 2; border-radius: 3px;
+                    background: root.connected ? Theme.green : Theme.muted; }
+                Muted { text: root.idle ? "Local" : root.phase; color: root.connected ? Theme.green : Theme.muted; }
+                KeyButton { y: (parent.height - self.height) / 2; text: "About"; clicked => { root.about(); } }
+                KeyButton { y: (parent.height - self.height) / 2;
+                    text: root.connected ? "Stop sharing" : "Stop";
+                    danger: true;
+                    enabled: !root.idle && root.phase != "Starting";
+                    clicked => { root.action("stop", ""); }
+                }
+            }
+        }
+
+        VerticalLayout {
+            padding-left: 26px; padding-right: 26px; padding-top: 22px; padding-bottom: 18px;
+            spacing: 12px;
+            Rectangle {
+                height: root.verify ? 224px : root.connected ? 92px : 151px;
+                border-radius: 13px;
+                border-width: 1px; border-color: Theme.line;
+                background: Theme.panel;
+                VerticalLayout {
+                    padding-left: 20px; padding-right: 20px;
+                    HorizontalLayout {
+                        height: 88px;
+                        spacing: 20px;
+                        Computer { name: root.local-name; caption: "This computer" + (root.local-ip == "" ? "" : "   ·   " + root.local-ip); live: true; }
+                        Image {
+                            source: root.connected ? @image-url("../../../assets/icons/shield-check.svg") : @image-url("../../../assets/icons/arrow-right-left.svg");
+                            colorize: root.connected ? Theme.green : Theme.muted;
+                            height: 23px; width: 23px; y: (parent.height - self.height) / 2;
+                        }
+                        Computer {
+                            name: root.peer-name; live: root.connected;
+                            caption: root.connected ? "Encrypted connection" : "Other computer";
+                        }
+                    }
+                    if !root.connected : Rectangle { height: 1px; background: Theme.line; }
+                    if root.verify : VerticalLayout {
+                        padding-top: 10px; padding-bottom: 12px; spacing: 6px;
+                        HorizontalLayout {
+                            Muted { text: "This computer"; width: 128px; }
+                            Label { text: root.my-pin; font-size: 13px; }
+                        }
+                        HorizontalLayout {
+                            Muted { text: "Other computer"; width: 128px; }
+                            Label { text: root.peer-pin; font-size: 13px; }
+                        }
+                        HorizontalLayout {
+                            Muted { text: "Check that both fingerprints match the other screen."; }
+                            KeyButton { y: (parent.height - self.height) / 2; text: "Trust this computer"; primary: true; clicked => { root.action("trust", ""); } }
+                        }
+                    }
+                    if (!root.connected && !root.verify) : HorizontalLayout {
+                        height: 60px;
+                        spacing: 10px;
+                        if (root.idle && root.paired) : Muted { text: "Input access is off."; }
+                        if (root.idle && root.paired) : KeyButton { y: (parent.height - self.height) / 2;
+                            text: "Forget peer"; clicked => { root.action("forget", ""); }
+                        }
+                        if (root.idle && root.paired) : KeyButton { y: (parent.height - self.height) / 2;
+                            text: "Unlock input"; primary: true; clicked => { root.action("unlock", ""); }
+                        }
+                        if ((root.idle && !root.paired) || root.unlocked) : KeyButton { y: (parent.height - self.height) / 2;
+                            text: root.unlocked ? "Listen for peer" : "Wait for pairing";
+                            clicked => { root.action(root.unlocked ? "listen" : "wait", ""); }
+                        }
+                        if ((root.idle && !root.paired) || root.unlocked) : Muted {
+                            text: "or"; width: 24px; horizontal-alignment: center;
+                        }
+                        if ((root.idle && !root.paired) || root.unlocked) : LineEdit {
+                            text <=> root.address; placeholder-text: "Other computer’s IP address";
+                            height: 35px; y: (parent.height - self.height) / 2;
+                            accepted => { root.action(root.unlocked ? "connect" : "pair", root.address); }
+                        }
+                        if ((root.idle && !root.paired) || root.unlocked) : KeyButton { y: (parent.height - self.height) / 2;
+                            text: root.unlocked ? "Connect" : "Pair computers";
+                            primary: true;
+                            clicked => { root.action(root.unlocked ? "connect" : "pair", root.address); }
+                        }
+                        if (!root.idle && !root.unlocked) : Muted { text: root.notice; }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                height: 38px;
+                spacing: 10px;
+                Label { text: "Peripherals"; font-size: 18px; font-weight: 650; horizontal-stretch: 0; }
+                Muted { text: root.devices.length + (root.devices.length == 1 ? " device" : " devices"); }
+                if root.connected : Muted { text: "Both computers can change targets"; horizontal-alignment: right; }
+            }
+            Rectangle {
+                background: Theme.panel; border-radius: 12px; border-color: Theme.line; border-width: 1px;
+                VerticalLayout {
+                    padding: 1px;
+                    HorizontalLayout {
+                        height: 42px;
+                        padding-left: 18px; padding-right: 22px; spacing: 10px;
+                        Muted { text: "Device"; }
+                        Muted { text: "Connected to"; width: 125px; }
+                        Muted { text: "Target"; width: 125px; }
+                        Muted { text: "State"; width: 94px; }
+                        Muted { text: ""; width: 132px; }
+                    }
+                    Rectangle { height: 1px; background: Theme.line; }
+                    if root.devices.length == 0 : Muted { text: root.phase == "Starting" ? "Finding devices…" : "No peripherals available"; horizontal-alignment: center; }
+                    if root.devices.length > 0 : ListView {
+                        for item in root.devices : Rectangle {
+                            height: 76px;
+                            Rectangle { height: 1px; background: Theme.line; y: parent.height - 1px; }
+                            HorizontalLayout {
+                                padding-left: 18px; padding-right: 22px; spacing: 10px;
+                                Image {
+                                    width: 24px; height: 24px; y: (parent.height - self.height) / 2; colorize: Theme.accent;
+                                    source: item.kind == "Keyboard" ? @image-url("../../../assets/icons/keyboard.svg")
+                                      : item.kind == "Mouse" ? @image-url("../../../assets/icons/mouse.svg")
+                                      : @image-url("../../../assets/icons/touchpad.svg");
+                                }
+                                VerticalLayout {
+                                    alignment: center; spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        height: 20px;
+                                        Label { text: item.kind; font-weight: 600; horizontal-stretch: 0; }
+                                        Muted { text: item.id; font-size: 11px; }
+                                    }
+                                    Muted { text: item.bus + "  ·  " + item.name; height: 18px; }
+                                }
+                                Label { text: item.host; width: 125px; }
+                                Label { text: item.target; color: item.forwarded ? Theme.accent : Theme.ink; width: 125px; }
+                                Muted { text: item.status; color: item.forwarded ? Theme.green : Theme.muted; width: 94px; }
+                                Rectangle {
+                                    width: 132px;
+                                    if item.action != "" : KeyButton { y: (parent.height - self.height) / 2;
+                                        width: 132px; text: item.action; enabled: item.available;
+                                        clicked => { root.action("device",item.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Label {
+                height: 22px;
+                font-size: 13px;
+                color: root.error != "" ? Theme.danger : Theme.muted;
+                text: root.error != "" ? root.error
+                    : root.unlocked ? "Listening or connecting allows the paired computer to send input here."
+                    : root.verify ? "Stop if either fingerprint differs."
+                    : root.idle && root.notice != "" ? root.notice
+                    : root.connected && root.notice != "" ? root.notice
+                    : root.connected ? "Choose a target for each shared device."
+                    : "Input stays on this computer until you choose a target.";
+            }
+        }
+
+        Rectangle {
+            height: 55px;
+            background: Theme.panel;
+            Rectangle { height: 1px; background: Theme.line; y: 0; }
+            HorizontalLayout {
+                padding-left: 26px; padding-right: 26px; spacing: 10px;
+                Image { source: @image-url("../../../assets/icons/lock-keyhole.svg"); colorize: Theme.muted; width: 16px; height: 16px; y: (parent.height - self.height) / 2; }
+                Muted { text: "Emergency stop"; horizontal-stretch: 0; }
+                Label { text: "Ctrl + Alt + Esc"; font-size: 13px; font-weight: 650; }
+                KeyButton { y: (parent.height - self.height) / 2; text: "Quit and release"; clicked => { root.action("quit", ""); } }
+            }
+        }
+    }
+}

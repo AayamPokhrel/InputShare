@@ -1,0 +1,16 @@
+[package]
+name = "inputshare-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+inputshare-core.workspace = true
+inputshare-protocol.workspace = true
+inputshare-transport.workspace = true
+inputshare-ipc.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["process", "signal"] }
+
+[dev-dependencies]
+tempfile = "3"

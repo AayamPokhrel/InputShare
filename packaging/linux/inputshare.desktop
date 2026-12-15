@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=InputShare
+Comment=Route keyboards, mice and trackpads between paired computers
+Exec=inputshare-desktop
+Icon=inputshare
+Terminal=false
+Categories=Utility;

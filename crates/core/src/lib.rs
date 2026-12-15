@@ -1,0 +1,11 @@
+mod device;
+mod event;
+mod routing;
+
+pub use device::*;
+pub use event::*;
+pub use routing::*;
+
+pub const MAX_DEVICES: usize = 64;
+pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_millis(250);
+pub const LEASE: std::time::Duration = std::time::Duration::from_secs(1);

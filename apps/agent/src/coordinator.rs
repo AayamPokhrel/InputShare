@@ -1,0 +1,454 @@
+use crate::{identity::Store, pool::Pool, worker::Worker};
+use anyhow::{Context, Result, bail, ensure};
+use inputshare_core::{Access, DeviceKind, LEASE, Route, Side, Stage, display_name, valid_report};
+use inputshare_ipc::{Action, Command, Event, Snapshot, State};
+use inputshare_protocol::{Control, Report};
+use inputshare_transport::{Link, Message, fingerprint};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
+
+enum Job {
+    Candidate(Vec<u8>),
+    Session(Link, Control),
+}
+
+pub struct Agent {
+    store: Store,
+    worker: Worker,
+    pool: Pool,
+    link: Option<Link>,
+    jobs: JoinSet<Result<Job>>,
+    state: State,
+    notice: String,
+    name: String,
+    peer: Option<String>,
+    candidate: Option<Vec<u8>>,
+    verify_until: Option<Instant>,
+    pulses: VecDeque<(u64, u64, Instant)>,
+    last_ack: u64,
+    peer_pulse: u64,
+}
+
+impl Agent {
+    pub async fn start(store: Store) -> Result<Self> {
+        let mut worker = Worker::launch(false)?;
+        let first = tokio::time::timeout(Duration::from_secs(4), worker.next()).await??;
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        let mut agent = Self::new(store, worker, display_name(&name, "Linux"));
+        agent.event(first)?;
+        Ok(agent)
+    }
+
+    fn new(store: Store, worker: Worker, name: String) -> Self {
+        Self {
+            store,
+            worker,
+            name,
+            pool: Pool::default(),
+            link: None,
+            jobs: JoinSet::new(),
+            state: State::Starting,
+            notice: String::new(),
+            peer: None,
+            candidate: None,
+            verify_until: None,
+            pulses: VecDeque::new(),
+            last_ack: 0,
+            peer_pulse: 0,
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            state: self.state,
+            name: self.name.clone(),
+            identity: fingerprint(&self.store.identity.cert),
+            paired: self.store.pin.as_deref().map(fingerprint),
+            candidate: self.candidate.as_deref().map(fingerprint),
+            rows: self.pool.rows.clone(),
+            peer: self.peer.clone(),
+            notice: self.notice.clone(),
+        }
+    }
+
+    fn close(&mut self) {
+        self.jobs = JoinSet::new();
+        self.link = None;
+        self.peer = None;
+        self.candidate = None;
+        self.verify_until = None;
+        self.pulses.clear();
+        self.last_ack = 0;
+        self.peer_pulse = 0;
+        self.pool = Pool::default();
+        let _ = self.worker.send(Action::Stop);
+    }
+
+    pub fn reset(&mut self, reason: String) -> Result<()> {
+        self.close();
+        self.notice = reason;
+        self.state = State::Starting;
+        self.worker = Worker::launch(false)?;
+        Ok(())
+    }
+
+    pub fn idle(&self) -> bool {
+        self.state == State::Idle
+    }
+
+    fn send(&self, message: Control) -> Result<()> {
+        self.link
+            .as_ref()
+            .context("No active session")?
+            .send(Message::Control(message))
+    }
+
+    pub fn command(&mut self, cmd: Command) -> Result<()> {
+        match cmd {
+            Command::Status | Command::Watch => return Ok(()),
+            Command::Quit => self.close(),
+            Command::Stop => self.reset("Sharing stopped".into())?,
+            Command::Forget => {
+                self.reset("Pairing removed".into())?;
+                self.store.forget()?;
+            }
+            Command::Pair { addr, listen } => {
+                ensure!(
+                    self.state == State::Idle && self.store.pin.is_none(),
+                    "Stop sharing and forget the existing peer before pairing"
+                );
+                let identity = self.store.identity.clone();
+                self.jobs.spawn(async move {
+                    Ok(Job::Candidate(
+                        inputshare_transport::pair(&identity.cert, (!listen).then_some(addr), addr)
+                            .await?,
+                    ))
+                });
+                self.state = State::Pairing;
+                self.notice = if listen {
+                    format!("Waiting for pairing on {addr}")
+                } else {
+                    format!("Pairing with {addr}")
+                };
+            }
+            Command::Trust(pin) => {
+                let cert = self
+                    .candidate
+                    .as_deref()
+                    .context("No pairing in progress")?;
+                ensure!(
+                    self.state == State::Verify
+                        && self.verify_until.is_some_and(|t| t > Instant::now()),
+                    "Pairing expired"
+                );
+                ensure!(
+                    pin.eq_ignore_ascii_case(&fingerprint(cert)),
+                    "Fingerprint mismatch"
+                );
+                self.store.trust(cert.to_vec())?;
+                self.state = State::Idle;
+                self.candidate = None;
+                self.verify_until = None;
+                self.notice = "Paired. Unlock input to choose which devices to share.".into();
+            }
+            Command::Unlock => {
+                ensure!(
+                    self.state == State::Idle,
+                    "Stop the current operation first"
+                );
+                self.worker = Worker::launch(true)?;
+                self.pool = Pool::default();
+                self.state = State::Unlocking;
+                self.notice = "Waiting for local authorization".into();
+            }
+            Command::Share(id, allowed) => {
+                ensure!(
+                    matches!(self.state, State::Unlocked | State::Connected),
+                    "Unlock input first"
+                );
+                let row = self.pool.row(Side::Local, id)?;
+                ensure!(
+                    row.device.access == Access::Available,
+                    "Device is local only"
+                );
+                if allowed {
+                    ensure!(row.stage == Stage::Private, "Already shared");
+                    let device = row.device.clone();
+                    if self.state == State::Connected {
+                        self.send(Control::Offer(device))?;
+                    }
+                    self.pool.row(Side::Local, id)?.stage = Stage::Home;
+                } else {
+                    ensure!(
+                        self.state == State::Unlocked,
+                        "Stop the pool to withdraw a device"
+                    );
+                    row.stage = Stage::Private;
+                }
+                self.notice.clear();
+            }
+            Command::Listen(addr) | Command::Connect(addr) => {
+                let listen = matches!(cmd, Command::Listen(_));
+                ensure!(
+                    self.state == State::Unlocked,
+                    "Unlock input before starting a session"
+                );
+                let pin = self.store.pin.clone().context("Pair a computer first")?;
+                let identity = self.store.identity.clone();
+                let hello = self.pool.hello(self.name.clone());
+                self.jobs.spawn(async move {
+                    let (link, hello) =
+                        inputshare_transport::open(&identity, &pin, addr, listen, hello).await?;
+                    Ok(Job::Session(link, hello))
+                });
+                self.state = if listen {
+                    State::Listening
+                } else {
+                    State::Connecting
+                };
+                self.notice = if listen {
+                    format!("Listening on {addr}")
+                } else {
+                    format!("Connecting to {addr}")
+                };
+            }
+            Command::Route {
+                host,
+                route,
+                target,
+            } => {
+                ensure!(
+                    self.state == State::Connected,
+                    "Connect both computers first"
+                );
+                let row = self.pool.exact(host, route)?;
+                ensure!(!row.stage.pending(), "Route already changing");
+                if row.target() == target {
+                    return Ok(());
+                }
+                if host == Side::Local {
+                    self.change(route, target != host)?;
+                } else {
+                    self.send(Control::Request {
+                        route,
+                        forward: target != host,
+                    })?;
+                }
+                self.notice.clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, route: Route, forward: bool) -> Result<()> {
+        let row = self.pool.row(Side::Local, route.id)?;
+        ensure!(row.stage != Stage::Private, "Unshared device");
+        // A concurrent change on the host wins. Its announcement is already in flight.
+        if row.revision != route.revision || row.stage.pending() {
+            return Ok(());
+        }
+        if forward && row.stage == Stage::Home {
+            let next = row.prepare().context("Invalid route")?;
+            self.send(Control::Prepare(next))?;
+        } else if !forward && row.stage == Stage::Forwarding {
+            self.worker.send(Action::Release(route))?;
+            row.stage = Stage::Returning;
+        }
+        Ok(())
+    }
+
+    fn job(&mut self, result: Job) -> Result<()> {
+        match result {
+            Job::Candidate(cert) => {
+                self.candidate = Some(cert);
+                self.state = State::Verify;
+                self.verify_until = Some(Instant::now() + Duration::from_secs(120));
+                self.notice = "Compare both fingerprints on the two computers".into();
+            }
+            Job::Session(link, Control::Hello { name, devices }) => {
+                for device in devices {
+                    self.pool.offer(device)?;
+                }
+                self.peer = Some(display_name(&name, "Peer"));
+                self.link = Some(link);
+                self.worker.send(Action::Arm)?;
+                self.notice = "Starting session".into();
+            }
+            Job::Session(..) => bail!("Unexpected greeting"),
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, event: Event) -> Result<bool> {
+        match event {
+            Event::Inventory(devices) => {
+                if self.state == State::Unlocking {
+                    ensure!(
+                        devices.iter().any(
+                            |d| d.kind == DeviceKind::Keyboard && d.access == Access::Available
+                        ),
+                        "No accessible emergency keyboard. Install the helper and authorize input."
+                    );
+                    self.state = State::Unlocked;
+                    self.notice = "Choose devices to share. Hold Ctrl+Alt+Esc to stop.".into();
+                } else if self.state == State::Starting {
+                    self.state = State::Idle;
+                }
+                self.pool.inventory(devices)?;
+            }
+            Event::Armed => {
+                ensure!(self.link.is_some(), "Missing peer");
+                self.state = State::Connected;
+                self.notice.clear();
+            }
+            Event::Pulse(stamp) => {
+                let sequence = self.pulses.back().map_or(1, |(seq, _, _)| seq + 1);
+                self.pulses.push_back((sequence, stamp, Instant::now()));
+                if self.pulses.len() > 5 {
+                    self.pulses.pop_front();
+                }
+                self.send(Control::Ping(sequence))?;
+                return Ok(false);
+            }
+            Event::Prepared(r) => {
+                let row = self.pool.exact(Side::Peer, r)?;
+                ensure!(
+                    row.stage == Stage::Preparing,
+                    "Unexpected receiver readiness"
+                );
+                row.stage = Stage::Ready;
+                self.send(Control::Ready(r))?;
+            }
+            Event::Grabbed(r) => {
+                let row = self.pool.exact(Side::Local, r)?;
+                ensure!(row.stage == Stage::Ready, "Unexpected capture");
+                row.stage = Stage::Forwarding;
+                self.send(Control::Active(r))?;
+            }
+            Event::Released(r) | Event::Busy(r) => {
+                let row = self.pool.exact(Side::Local, r)?;
+                if matches!(event, Event::Busy(_)) {
+                    self.notice =
+                        "Device busy. Release keys, buttons and contacts, then try again.".into();
+                }
+                row.stage = Stage::Home;
+                self.send(Control::Home(r))?;
+            }
+            Event::Report(route, events) => {
+                let row = self.pool.exact(Side::Local, route)?;
+                if row.stage == Stage::Returning {
+                    return Ok(false);
+                }
+                ensure!(
+                    row.stage == Stage::Forwarding && valid_report(&events, row.device.kind),
+                    "Invalid source input"
+                );
+                self.link
+                    .as_ref()
+                    .context("Missing peer")?
+                    .send(Message::Input(Report {
+                        route,
+                        events,
+                        pulse: self.peer_pulse,
+                    }))?;
+                return Ok(false);
+            }
+            Event::Stopped(reason) => bail!("{reason}"),
+        }
+        Ok(true)
+    }
+
+    fn fresh(&self, seq: u64) -> Result<u64> {
+        self.pulses
+            .iter()
+            .find(|(n, _, t)| *n == seq && t.elapsed() < LEASE)
+            .map(|(_, stamp, _)| *stamp)
+            .context("Expired peer data")
+    }
+
+    fn incoming(&mut self, message: Message) -> Result<bool> {
+        let c = match message {
+            Message::Input(report) => {
+                let row = self.pool.row(Side::Peer, report.route.id)?;
+                if !row.accepts(report.route) {
+                    return Ok(false);
+                }
+                ensure!(
+                    valid_report(&report.events, row.device.kind),
+                    "Invalid incoming report"
+                );
+                self.fresh(report.pulse)?;
+                self.worker
+                    .send(Action::Inject(report.route, report.events))?;
+                return Ok(false);
+            }
+            Message::Control(c) => c,
+        };
+        match c {
+            Control::Ping(n) => {
+                ensure!(n > self.peer_pulse, "Invalid heartbeat");
+                self.peer_pulse = n;
+                self.send(Control::Pong(n))?;
+                return Ok(false);
+            }
+            Control::Pong(n) => {
+                ensure!(n > self.last_ack, "Duplicate heartbeat");
+                self.worker.send(Action::Renew(self.fresh(n)?))?;
+                self.last_ack = n;
+                return Ok(false);
+            }
+            Control::Offer(device) => self.pool.offer(device)?,
+            Control::Request { route, forward } => self.change(route, forward)?,
+            Control::Prepare(r) => {
+                let row = self.pool.row(Side::Peer, r.id)?;
+                ensure!(row.prepare() == Some(r), "Conflicting remote handoff");
+                self.worker.send(Action::Prepare(r, row.device.kind))?;
+            }
+            Control::Ready(r) => {
+                let row = self.pool.exact(Side::Local, r)?;
+                ensure!(row.stage == Stage::Preparing, "Unexpected target readiness");
+                self.worker.send(Action::Grab(r))?;
+                row.stage = Stage::Ready;
+            }
+            Control::Active(r) => {
+                let row = self.pool.exact(Side::Peer, r)?;
+                ensure!(row.stage == Stage::Ready, "Unexpected route activation");
+                row.stage = Stage::Forwarding;
+            }
+            Control::Home(r) => {
+                let row = self.pool.exact(Side::Peer, r)?;
+                ensure!(row.accepts(r), "Unexpected route release");
+                self.worker.send(Action::Remove(r))?;
+                row.stage = Stage::Home;
+            }
+            Control::Stop => bail!("Peer stopped sharing"),
+            Control::Hello { .. } => bail!("Repeated greeting"),
+        }
+        Ok(true)
+    }
+
+    pub async fn next(&mut self) -> Result<bool> {
+        tokio::select! {
+            event = self.worker.next() => self.event(event?),
+            Some(job) = self.jobs.join_next() => { self.job(job??)?; Ok(true) },
+            msg = async {
+                match self.link.as_mut() {
+                    Some(link) => link.next().await,
+                    None => std::future::pending().await,
+                }
+            } => self.incoming(msg?),
+        }
+    }
+
+    pub fn check(&mut self) -> Result<()> {
+        ensure!(
+            self.verify_until.is_none_or(|t| t > Instant::now()),
+            "Pairing expired"
+        );
+        self.pool.check_pending()
+    }
+}
+
+#[cfg(test)]
+mod tests;

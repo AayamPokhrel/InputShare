@@ -1,0 +1,15 @@
+[package]
+name = "inputshare-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+inputshare-core.workspace = true
+inputshare-native.workspace = true
+inputshare-ipc.workspace = true
+anyhow.workspace = true
+getrandom = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true

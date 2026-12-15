@@ -1,0 +1,11 @@
+[package]
+name = "inputshare"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+inputshare-core.workspace = true
+inputshare-ipc.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["signal"] }

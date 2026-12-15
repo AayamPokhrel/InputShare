@@ -1,0 +1,16 @@
+[package]
+name = "inputshare-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+inputshare-core.workspace = true
+inputshare-ipc.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+if-addrs = "0.16"
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "system-tray"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"
