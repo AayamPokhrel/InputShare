@@ -14,6 +14,7 @@ pub struct Node {
     group: [u8; 512],
     name: [u8; 256],
     seat: [u8; 64],
+    attachment: [u8; 512],
     kind: u32,
     bus: u32,
     access: u32,
@@ -65,6 +66,9 @@ fn bytes(field: &[u8]) -> &[u8] {
 }
 
 impl Node {
+    pub fn attachment(&self) -> &[u8] {
+        bytes(&self.attachment)
+    }
     pub fn token(&self) -> &[u8] {
         bytes(&self.path)
     }

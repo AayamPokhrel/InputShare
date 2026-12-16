@@ -1,0 +1,41 @@
+name: Windows packages
+on:
+  workflow_dispatch:
+  push:
+    branches: [release/windows]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the Windows Driver Kit and Inno Setup
+        run: |
+          $kit = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $sdk = "10.0.26100.0"
+          if (!(Test-Path "$kit\Include\$sdk\shared\ntdef.h")) { throw "Missing 26100 SDK" }
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/10.0.26100.6584/microsoft.windows.wdk.x64.10.0.26100.6584.nupkg"
+          $zip = "$env:RUNNER_TEMP\wdk.zip"
+          Invoke-WebRequest $url -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'c393d03dfb640b5c92f546b32f6770ef68cd3aaf691956e7d66d8e2c28a1b55e') { throw "Unexpected WDK package" }
+          tar -xf $zip -C $kit --strip-components 1 c
+          if ($LASTEXITCODE) { throw "WDK extraction failed" }
+          choco install innosetup --version 6.4.3 --yes --no-progress
+      - name: Test the agent and routing protocol
+        run: cargo test --locked -p inputshare-agent -p inputshare-core -p inputshare-protocol -p inputshare-transport
+      - name: Build the x64 installer and portable archive
+        shell: powershell
+        run: ./packaging/windows/build.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          if-no-files-found: error
+          path: |
+            target/windows/x86_64-pc-windows-msvc/*-setup.exe
+            target/windows/x86_64-pc-windows-msvc/*-portable.zip

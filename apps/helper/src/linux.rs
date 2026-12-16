@@ -135,6 +135,7 @@ fn run_loop(session: Option<&Session>, routes: &mut Routes) -> Result<()> {
                 Action::Prepare(..) if !session.can_receive() => {
                     bail!("Receiving requires the default desktop seat")
                 }
+                Action::WarmOutputs { .. } if !session.can_receive() => {}
                 _ if lease.is_some() => routes.apply(action, &devices)?,
                 _ => bail!("Sharing is inactive"),
             }

@@ -1,0 +1,6 @@
+{
+    "uuid": "inputshare@aayampokhrel.github.io",
+    "name": "InputShare",
+    "description": "Let the InputShare agent detect screen edges and position the pointer during a handoff.",
+    "shell-version": ["48", "49", "50", "51"]
+}

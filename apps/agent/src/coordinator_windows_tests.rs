@@ -3,6 +3,7 @@ use inputshare_core::{Bus, Device, Input};
 
 fn keyboard(access: Access) -> Device {
     Device {
+        key: [9; 16],
         id: 9,
         kind: DeviceKind::Keyboard,
         name: "Physical keyboard".into(),
@@ -47,6 +48,7 @@ async fn driver_backed_windows_device_can_unlock_and_share() -> Result<()> {
         "Windows".into(),
     );
     let locked_mouse = Device {
+        key: [10; 16],
         id: 10,
         kind: DeviceKind::Mouse,
         name: "USB Mouse".into(),
@@ -62,6 +64,7 @@ async fn driver_backed_windows_device_can_unlock_and_share() -> Result<()> {
 
     agent.state = State::Unlocking;
     let available_mouse = Device {
+        key: [10; 16],
         id: 10,
         kind: DeviceKind::Mouse,
         name: "USB Mouse".into(),
@@ -93,6 +96,7 @@ async fn linux_device_can_be_prepared_and_received() -> Result<()> {
     agent.state = State::Unlocking;
     agent.event(Event::Inventory(vec![keyboard(Access::Unsupported)]))?;
     let mouse = Device {
+        key: [7; 16],
         id: 7,
         kind: DeviceKind::Mouse,
         name: "Linux mouse".into(),

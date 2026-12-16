@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use inputshare_core::{Device, DeviceId, DeviceKind, Input, Route, Row, Side};
+use inputshare_core::{Device, DeviceId, DeviceKind, Input, Layout, Route, Row, Side};
 use inputshare_protocol::{MAX_PACKET, decode, frame};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
@@ -40,6 +40,7 @@ pub enum Command {
     Stop,
     Quit,
     Configure(Preferences),
+    SetLayout(Layout),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +82,8 @@ pub struct Snapshot {
     pub peer: Option<String>,
     pub rows: Vec<Row>,
     pub notice: String,
+    pub layout: Layout,
+    pub handoff: String,
 }
 
 pub type Response = Result<Snapshot, String>;
@@ -96,6 +99,8 @@ pub enum Action {
     Remove(Route),
     Inject(Route, Vec<Input>),
     Stop,
+    GrabGroup(Vec<Route>),
+    WarmOutputs { pointer: bool, keyboard: bool },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +114,7 @@ pub enum Event {
     Busy(Route),
     Report(Route, Vec<Input>),
     Stopped(String),
+    GroupBusy(DeviceKind),
 }
 
 pub fn read_sync<T: DeserializeOwned>(input: &mut impl Read) -> io::Result<T> {

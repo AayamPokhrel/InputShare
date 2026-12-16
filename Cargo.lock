@@ -2379,7 +2379,7 @@ checksum = "36eee07d8e02bd95bf52b2e642cf13d33701b94c6e4b04fbf1d1fb07e9cb19e7"
 
 [[package]]
 name = "inputshare"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "inputshare-core",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "inputshare-agent"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "inputshare-core",
@@ -2399,18 +2399,20 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
+ "x11rb",
+ "zbus",
 ]
 
 [[package]]
 name = "inputshare-core"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "inputshare-desktop"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "if-addrs",
@@ -2424,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "inputshare-helper"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",
@@ -2432,12 +2434,13 @@ dependencies = [
  "inputshare-ipc",
  "inputshare-native",
  "rustix 1.1.6",
+ "sha2",
  "tokio",
 ]
 
 [[package]]
 name = "inputshare-ipc"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "inputshare-core",
@@ -2451,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "inputshare-native"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "cc",
  "inputshare-core",
@@ -2460,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "inputshare-protocol"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "inputshare-core",
@@ -2470,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "inputshare-transport"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "inputshare-protocol",

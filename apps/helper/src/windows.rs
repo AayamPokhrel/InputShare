@@ -158,15 +158,18 @@ fn run_step(
                     Action::Prepare(..) if !session.can_receive() => {
                         bail!("Receiving requires the ordinary unlocked desktop")
                     }
+                    Action::WarmOutputs { .. } => {}
                     _ if lease.is_some() => {
-                        let grab_route = match action {
-                            Action::Grab(route) => Some(route),
-                            _ => None,
+                        let grabs = match &action {
+                            Action::Grab(route) => vec![*route],
+                            Action::GrabGroup(routes) => routes.clone(),
+                            _ => Vec::new(),
                         };
                         routes.apply(action, devices)?;
-                        if let Some(route) = grab_route
-                            && let Some((_, capture)) = routes.captures.get_mut(&route.id)
-                        {
+                        for route in grabs {
+                            let Some((_, capture)) = routes.captures.get_mut(&route.id) else {
+                                continue;
+                            };
                             let tx_cap = tx.clone();
                             capture.start_reader(move |res| {
                                 tx_cap.send(HelperMsg::Capture(route, res)).is_ok()

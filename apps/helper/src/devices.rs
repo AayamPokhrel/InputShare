@@ -3,6 +3,7 @@ use inputshare_core::{Access, Device, DeviceId, DeviceKind, MAX_DEVICES};
 #[cfg(target_os = "linux")]
 use inputshare_native::Hotkey;
 use inputshare_native::{Node, Session, enumerate};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub struct Devices {
@@ -38,7 +39,20 @@ impl Devices {
                     self.next
                 }
             };
+            // Keep hardware identifiers on this computer. A missing identifier
+            // still permits manual sharing, but cannot identify a saved device.
+            let mut key = [0; 16];
+            if !node.attachment().is_empty() {
+                let digest = Sha256::new()
+                    .chain_update([node.kind() as u8, node.bus() as u8])
+                    .chain_update(node.name().as_bytes())
+                    .chain_update([0])
+                    .chain_update(node.attachment())
+                    .finalize();
+                key.copy_from_slice(&digest[..16]);
+            }
             rows.push(Device {
+                key,
                 id,
                 name: node.name(),
                 kind: node.kind(),

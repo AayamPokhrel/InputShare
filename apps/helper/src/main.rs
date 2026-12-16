@@ -30,9 +30,29 @@ struct Routes {
     captures: BTreeMap<DeviceId, (Route, Capture)>,
     receivers: BTreeMap<DeviceId, Receiver>,
     outputs: BTreeMap<bool, Output>,
+    attached_at: [u64; 2],
+    warm: [bool; 2],
 }
 
 impl Routes {
+    fn output(&mut self, keyboard: bool) -> Result<u64> {
+        let index = usize::from(keyboard);
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.outputs.entry(keyboard) {
+            entry.insert(Output::open(keyboard).context("Could not open desktop input output")?);
+            // udev and the compositor need time to attach a new virtual device.
+            self.attached_at[index] = now() + if cfg!(target_os = "linux") { 200 } else { 0 };
+        }
+        Ok(self.attached_at[index])
+    }
+
+    fn discard_unused(&mut self, keyboard: bool) {
+        if !self.warm[usize::from(keyboard)]
+            && self.receivers.values().all(|r| r.keyboard != keyboard)
+        {
+            self.outputs.remove(&keyboard);
+        }
+    }
+
     fn release_all(&mut self) -> Result<()> {
         self.captures.clear();
         for (&id, receiver) in &self.receivers {
@@ -49,6 +69,37 @@ impl Routes {
 
     fn apply(&mut self, action: Action, devices: &Devices) -> Result<()> {
         match action {
+            Action::GrabGroup(routes) => {
+                ensure!(
+                    (1..=MAX_DEVICES).contains(&routes.len()),
+                    "Invalid group size"
+                );
+                // Dropping the temporary map releases every grab on a busy member.
+                let mut pending = BTreeMap::new();
+                for &route in &routes {
+                    ensure!(
+                        !self.captures.contains_key(&route.id) && !pending.contains_key(&route.id),
+                        "Already captured"
+                    );
+                    let node = devices.nodes.get(&route.id).context("Device removed")?;
+                    ensure!(node.access() == Access::Available, "Device unavailable");
+                    match Capture::open(node) {
+                        Ok(c) => {
+                            pending.insert(route.id, (route, c));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+                            drop(pending);
+                            send(Event::GroupBusy(node.kind()))?;
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e).context("Could not capture group"),
+                    }
+                }
+                self.captures.append(&mut pending);
+                for route in routes {
+                    send(Event::Grabbed(route))?;
+                }
+            }
             Action::Grab(route) => {
                 ensure!(!self.captures.contains_key(&route.id), "Already captured");
                 let node = devices.nodes.get(&route.id).context("Device removed")?;
@@ -71,31 +122,42 @@ impl Routes {
                 ensure!(current == route, "Stale capture");
                 send(Event::Released(route))?;
             }
+            Action::WarmOutputs { pointer, keyboard } => {
+                self.warm = [pointer, keyboard];
+                for kind in [false, true] {
+                    if self.warm[usize::from(kind)] {
+                        // Preparation is an optimization. A real route still
+                        // validates and reports any failure to open the output.
+                        let _ = self.output(kind);
+                    } else {
+                        self.discard_unused(kind);
+                    }
+                }
+            }
             Action::Prepare(route, kind) => {
                 ensure!(
                     !self.receivers.contains_key(&route.id) && self.receivers.len() < MAX_DEVICES,
                     "Invalid receiver request"
                 );
                 let keyboard = kind == DeviceKind::Keyboard;
-                if let std::collections::btree_map::Entry::Vacant(e) = self.outputs.entry(keyboard)
-                {
-                    e.insert(
-                        Output::open(keyboard).context("Could not open desktop input output")?,
-                    );
-                }
-                // Linux needs time for udev and the compositor to attach the virtual device.
-                let delay = if cfg!(target_os = "linux") { 200 } else { 0 };
+                let ready_at = self.output(keyboard)?;
                 self.receivers.insert(
                     route.id,
                     Receiver {
                         route,
                         keyboard,
-                        ready_at: Some(now() + delay),
+                        ready_at: Some(ready_at),
                     },
                 );
             }
             Action::Inject(route, events) => {
-                let rx = self.receivers.get(&route.id).context("Unknown receiver")?;
+                // Remove takes priority over the injection queue during a handoff.
+                let Some(rx) = self.receivers.get(&route.id) else {
+                    return Ok(());
+                };
+                if rx.route.revision > route.revision {
+                    return Ok(());
+                }
                 ensure!(
                     rx.route == route && rx.ready_at.is_none(),
                     "Inactive receiver"
@@ -115,9 +177,7 @@ impl Routes {
                     .get_mut(&rx.keyboard)
                     .context("Missing output")?
                     .release(route.id)?;
-                if self.receivers.values().all(|r| r.keyboard != rx.keyboard) {
-                    self.outputs.remove(&rx.keyboard);
-                }
+                self.discard_unused(rx.keyboard);
             }
             _ => bail!("Invalid route operation"),
         }

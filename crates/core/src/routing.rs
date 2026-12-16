@@ -8,6 +8,15 @@ pub enum Side {
     Peer,
 }
 
+impl Side {
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Local => Self::Peer,
+            Self::Peer => Self::Local,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
     pub id: DeviceId,
@@ -63,10 +72,7 @@ impl Row {
         if self.stage != Stage::Forwarding {
             return self.host;
         }
-        match self.host {
-            Side::Local => Side::Peer,
-            Side::Peer => Side::Local,
-        }
+        self.host.opposite()
     }
 
     pub fn prepare(&mut self) -> Option<Route> {
@@ -92,6 +98,7 @@ mod tests {
     fn old_reports_cannot_follow_a_new_assignment() {
         let mut row = Row::new(
             Device {
+                key: [7; 16],
                 id: 1,
                 name: "Mouse".into(),
                 kind: DeviceKind::Mouse,

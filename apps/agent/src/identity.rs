@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use inputshare_core::Layout;
 use inputshare_ipc::{Preferences, private_directory};
 use inputshare_transport::Identity;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,7 @@ pub struct Store {
     pub identity: Arc<Identity>,
     pub pin: Option<Vec<u8>>,
     pub preferences: Preferences,
+    pub layout: Layout,
 }
 
 #[cfg(target_os = "linux")]
@@ -100,8 +102,18 @@ impl Store {
             .map(|data| inputshare_protocol::decode(&data))
             .transpose()?
             .unwrap_or_default();
+        let mut layout = Layout::default();
+        if let Some(cert) = &pin
+            && let Some(data) = load(&path.join("handoff"))?
+        {
+            let (peer, saved): (String, Layout) = inputshare_protocol::decode(&data)?;
+            if peer == inputshare_transport::fingerprint(cert) && saved.valid() {
+                layout = saved;
+            }
+        }
         Ok(Self {
             path,
+            layout,
             identity: Arc::new(identity),
             pin,
             preferences,
@@ -130,8 +142,23 @@ impl Store {
         Ok(())
     }
 
+    pub fn save_layout(&mut self, layout: Layout) -> Result<()> {
+        let peer = self.pin.as_deref().context("Pair a computer first")?;
+        save(
+            &self.path.join("handoff"),
+            &inputshare_protocol::encode(&(inputshare_transport::fingerprint(peer), &layout))?,
+        )?;
+        self.layout = layout;
+        Ok(())
+    }
+
     pub fn forget(&mut self) -> Result<()> {
         if self.pin.is_some() {
+            let file = self.path.join("handoff");
+            if load(&file)?.is_some() {
+                fs::remove_file(file)?;
+            }
+            self.layout = Layout::default();
             #[cfg(target_os = "windows")]
             let _ = load(&self.path.join("peer.der"))?;
             fs::remove_file(self.path.join("peer.der"))?;

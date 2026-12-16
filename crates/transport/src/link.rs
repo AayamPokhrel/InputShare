@@ -164,6 +164,7 @@ async fn writer(
     mut inputs: mpsc::Receiver<(Instant, Report)>,
 ) -> Result<()> {
     let mut streams: HashMap<u32, (u32, SendStream)> = HashMap::new();
+    let mut closed = HashMap::new();
     let mut buf = [0; 1024];
     loop {
         let message = tokio::select! {
@@ -185,15 +186,24 @@ async fn writer(
         };
         match message {
             Message::Control(c) => {
-                if let Control::Home(route) = &c
-                    && let Some((_, mut tx)) = streams.remove(&route.id)
-                {
-                    tx.finish()?;
+                if let Control::Home(route) = &c {
+                    closed.insert(route.id, route.revision);
+                    if let Some((_, mut tx)) = streams.remove(&route.id) {
+                        tx.finish()?;
+                    }
                 }
                 write_frame(&mut ctrl, &encode(&c)?).await?;
             }
             Message::Input(report) => {
                 let route = report.route;
+                // A prioritized Home can overtake the final motion reports.
+                // Never reopen that stream after releasing its route.
+                if closed
+                    .get(&route.id)
+                    .is_some_and(|&rev| rev >= route.revision)
+                {
+                    continue;
+                }
                 let (revision, tx) = match streams.entry(route.id) {
                     std::collections::hash_map::Entry::Occupied(s) => s.into_mut(),
                     std::collections::hash_map::Entry::Vacant(s) => {

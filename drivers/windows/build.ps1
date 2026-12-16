@@ -31,13 +31,13 @@ if (-not (Test-Path "$Kit\Include\wdf\kmdf\$KmdfVer\wdf.h")) {
     throw "KMDF $KmdfVer headers not found under $Kit\Include\wdf\kmdf"
 }
 
-$Cl = Get-Command cl.exe -ErrorAction SilentlyContinue
+$Cl = (Get-Command cl.exe -ErrorAction SilentlyContinue).Source
 if (-not $Cl) {
     $Cl = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe' -ErrorAction SilentlyContinue |
-        Select-Object -First 1
+        Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
 }
 if (-not $Cl) { throw 'Visual Studio 2022 cl.exe not found' }
-$VcBin = Split-Path $Cl.Source
+$VcBin = Split-Path $Cl
 $VcLib = [IO.Path]::GetFullPath((Join-Path $VcBin "..\..\..\lib\$Arch"))
 $Link = Join-Path $VcBin 'link.exe'
 
@@ -61,7 +61,7 @@ $InfArch = if ($Arch -eq 'arm64') { 'NTarm64' } else { 'NTamd64' }
 $CatOs = if ($Arch -eq 'arm64') { '10_VB_ARM64' } else { '10_VB_X64' }
 
 $Pdb = Join-Path $OutDir 'inputshare_filter.pdb'
-& $Cl.Source /nologo /c /kernel /W4 /WX /wd4324 /O2 /Zi /GS /sdl /guard:cf `
+& $Cl /nologo /c /kernel /W4 /WX /wd4324 /O2 /Zi /GS /sdl /guard:cf `
     /D $ArchDef /D "_WIN64" /D "NTDDI_VERSION=0x0A000008" /D "_WIN32_WINNT=0x0A00" /D "KMDF_VERSION_MAJOR=1" /D "KMDF_VERSION_MINOR=15" `
     /I $KmInc /I $KmCrtInc /I $SharedInc /I $WdfInc /I $VcInc /I $PSScriptRoot `
     "/Fo$Obj" "/Fd$Pdb" $Src
@@ -74,7 +74,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Driver compilation failed' }
     ntoskrnl.lib hal.lib wmilib.lib wdfdriverentry.lib wdfldr.lib bufferoverflowfastfailk.lib
 if ($LASTEXITCODE -ne 0) { throw 'Driver link failed' }
 
-$Version = '0.2.5.0'
+$Version = '1.0.0.0'
 $CargoToml = Join-Path $Root 'Cargo.toml'
 if (Test-Path $CargoToml) {
     $m = Select-String -Path $CargoToml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -85,6 +85,7 @@ if ($Arch -eq 'arm64') {
     $InfText = $InfText -replace 'NTamd64', 'NTarm64'
 }
 $StampInf = Join-Path "$Kit\bin\$SdkVer\x86" 'stampinf.exe'
+if (-not (Test-Path $StampInf)) { $StampInf = Join-Path "$Kit\bin\$SdkVer\x64" 'stampinf.exe' }
 Set-Content -Path $InfDst -Value $InfText -Encoding Ascii
 if (Test-Path $StampInf) {
     $StampArch = if ($Arch -eq 'arm64') { 'arm64' } else { 'amd64' }

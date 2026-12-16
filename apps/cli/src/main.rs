@@ -40,6 +40,14 @@ fn display(s: &Snapshot, details: bool, all: bool) -> io::Result<()> {
         if let Some(name) = &s.peer {
             writeln!(out, "Connected to   {name}")?;
         }
+        if let Some(edge) = s.layout.edge {
+            writeln!(
+                out,
+                "Handoff        {edge:?} · {} devices · {}",
+                s.layout.members.len(),
+                s.handoff
+            )?;
+        }
     }
     if !s.notice.is_empty() {
         writeln!(out, "{}", s.notice)?;

@@ -75,6 +75,12 @@ static int describe(struct udev_device *d, is_device *out, const char *probe_sea
         !copy(out->group, sizeof out->group, udev_device_get_syspath(group ? group : input)))
         return 0;
     copy(out->name, sizeof out->name, udev_device_get_sysattr_value(input, "name"));
+    // eventN, inputN and the HID instance suffix can all change on reboot.
+    const char *key = udev_device_get_sysattr_value(input, "uniq");
+    if (!key || !*key) key = udev_device_get_property_value(d, "ID_SERIAL_SHORT");
+    if (!key || !*key) key = udev_device_get_property_value(d, "ID_PATH");
+    if (!key || !*key) key = udev_device_get_sysattr_value(input, "phys");
+    copy(out->attachment, sizeof out->attachment, key);
     out->kind = pad ? IS_TRACKPAD : keyboard ? IS_KEYBOARD : IS_MOUSE;
     out->bus = bus(d, input);
     if (keyboard && (mouse || pad)) {

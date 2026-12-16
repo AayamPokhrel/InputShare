@@ -1,9 +1,9 @@
 use anyhow::{Result, ensure};
-use inputshare_core::{Device, Input, Route};
+use inputshare_core::{Device, Input, Layout, Route};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::borrow::Cow;
 
-pub const ALPN: &[u8] = b"inputshare/1";
+pub const ALPN: &[u8] = b"inputshare/2";
 pub const PORT: u16 = 48736;
 pub const MAX_PACKET: usize = 64 * 1024;
 
@@ -11,9 +11,15 @@ pub const MAX_PACKET: usize = 64 * 1024;
 /// the recipient. Prepare, Active and Home name the sender's attachments.
 #[derive(Serialize, Deserialize)]
 pub enum Control {
-    Hello { name: String, devices: Vec<Device> },
+    Hello {
+        name: String,
+        devices: Vec<Device>,
+    },
     Offer(Device),
-    Request { route: Route, forward: bool },
+    Request {
+        route: Route,
+        forward: bool,
+    },
     Prepare(Route),
     Ready(Route),
     Active(Route),
@@ -21,6 +27,18 @@ pub enum Control {
     Ping(u64),
     Pong(u64),
     Stop,
+    Layout(Layout),
+    CursorReady {
+        revision: u64,
+        ready: bool,
+    },
+    Cross {
+        revision: u64,
+        position: u16,
+        routes: Vec<(Route, bool)>,
+    },
+    AcceptCross(bool),
+    FinishCross(bool),
 }
 
 /// A reliable unidirectional stream per route revision.
@@ -81,7 +99,7 @@ mod tests {
         }
     }
     #[test]
-    fn wire_version_one() {
+    fn route_encoding_and_frame_bounds() {
         let route = Route {
             id: 42,
             revision: 3,

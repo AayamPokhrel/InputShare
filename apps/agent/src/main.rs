@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod coordinator;
+mod cursor;
 mod identity;
 mod pool;
 mod worker;
@@ -143,6 +144,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        agent.update_cursor();
         publish.send_if_modified(|last| {
             let next = agent.snapshot();
             if *last == next {

@@ -6,6 +6,7 @@ type Fake = (Agent, mpsc::Receiver<Action>, mpsc::Sender<Event>);
 
 fn mouse() -> Device {
     Device {
+        key: [7; 16],
         id: 7,
         kind: DeviceKind::Mouse,
         name: "Mouse".into(),
@@ -19,6 +20,7 @@ async fn setup(dir: &std::path::Path, name: &str) -> Result<Fake> {
     let mut agent = Agent::new(Store::at(dir.join(name))?, worker, name.into());
     let mut keyboard = mouse();
     keyboard.id = 9;
+    keyboard.key = [9; 16];
     keyboard.kind = DeviceKind::Keyboard;
     agent.state = State::Unlocking;
     agent.event(Event::Inventory(vec![mouse(), keyboard]))?;
@@ -273,5 +275,170 @@ async fn sustained_input_burst_does_not_overflow_control_queue() -> Result<()> {
     }
     assert!(saw_ping);
     assert_eq!(received_inputs, 600);
+    Ok(())
+}
+
+fn group() -> inputshare_core::Layout {
+    use inputshare_core::{Edge, Layout, Member};
+    Layout {
+        revision: 0,
+        edge: Some(Edge::Right),
+        members: [7, 9]
+            .into_iter()
+            .map(|id| Member {
+                host: Side::Local,
+                key: [id; 16],
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn saved_group_matches_new_session_ids_but_never_grants_sharing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut a, _, _) = setup(root.path(), "a").await?;
+    let layout = group();
+    assert!(a.command(Command::SetLayout(layout.clone())).await.is_err());
+    assert!(layout.resolve(&a.pool.rows).is_none());
+    a.command(Command::Share(9, true)).await?;
+    assert_eq!(layout.resolve(&a.pool.rows).unwrap().len(), 2);
+    let mut duplicate = a.pool.rows[0].clone();
+    duplicate.device.id = 8;
+    a.pool.rows.push(duplicate);
+    assert!(layout.resolve(&a.pool.rows).is_none());
+    let mut devices = a.pool.rows[..2]
+        .iter()
+        .map(|row| row.device.clone())
+        .collect::<Vec<_>>();
+    for device in &mut devices {
+        device.id += 1000;
+    }
+    a.store
+        .trust(inputshare_transport::Identity::generate()?.cert)?;
+    a.store.save_layout(layout.clone())?;
+    let mut store = Store::at(root.path().join("a"))?;
+    assert_eq!(store.layout, layout);
+    a.close();
+    assert_eq!(a.snapshot().layout, inputshare_core::Layout::default());
+    a.state = State::Unlocking;
+    a.event(Event::Inventory(devices))?;
+    assert!(layout.resolve(&a.pool.rows).is_none());
+    a.command(Command::Share(1007, true)).await?;
+    a.command(Command::Share(1009, true)).await?;
+    assert_eq!(layout.resolve(&a.pool.rows).unwrap()[0].device.id, 1007);
+    store.forget()?;
+    assert_eq!(
+        Store::at(root.path().join("a"))?.layout,
+        inputshare_core::Layout::default()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_crosses_and_returns_home_over_quic() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut a, mut ah, _a_events) = setup(root.path(), "a").await?;
+    let (mut b, mut bh, _b_events) = setup(root.path(), "b").await?;
+    a.command(Command::Share(9, true)).await?;
+    a.store.trust(b.store.identity.cert.clone())?;
+    b.store.trust(a.store.identity.cert.clone())?;
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    a.command(Command::Listen(addr)).await?;
+    b.command(Command::Connect(addr)).await?;
+    tokio::try_join!(next(&mut a), next(&mut b))?;
+    for (agent, helper) in [(&mut a, &mut ah), (&mut b, &mut bh)] {
+        assert!(matches!(action(helper).await?, Action::Arm));
+        agent.event(Event::Armed)?;
+    }
+    let mut keyboard_only = group();
+    keyboard_only.members.remove(0);
+    assert!(a.command(Command::SetLayout(keyboard_only)).await.is_err());
+    a.command(Command::SetLayout(group())).await?;
+    next(&mut b).await?;
+    assert_eq!(a.snapshot().layout.clone().mirror(), b.snapshot().layout);
+    assert_eq!(b.snapshot().layout.edge, Some(inputshare_core::Edge::Left));
+    let (left, left_entry, _left_events) = cursor::Monitor::simulated();
+    let (right, right_entry, _right_events) = cursor::Monitor::simulated();
+    a.handoff.monitor = Some(left);
+    b.handoff.monitor = Some(right);
+    for agent in [&mut a, &mut b] {
+        agent.cursor_event(cursor::Event::Ready)?;
+    }
+    tokio::try_join!(next(&mut a), next(&mut b))?;
+    assert!(!b.cursor_event(cursor::Event::Cross(1))?);
+
+    // A busy keyboard cancels the entire group. A retry gets fresh revisions.
+    for revision in 1..=2 {
+        assert!(a.cursor_event(cursor::Event::Cross(32768))?);
+        assert!(!a.cursor_event(cursor::Event::Cross(2))?);
+        next(&mut b).await?;
+        next(&mut a).await?;
+        let routes = [Route { id: 7, revision }, Route { id: 9, revision }];
+        for route in routes {
+            next(&mut b).await?;
+            assert!(matches!(action(&mut bh).await?, Action::Prepare(r, _) if r == route));
+            b.event(Event::Prepared(route))?;
+            next(&mut a).await?;
+            if route.id == 7 {
+                assert!(ah.try_recv().is_err());
+            }
+        }
+        assert!(matches!(action(&mut ah).await?, Action::GrabGroup(rs) if rs == routes));
+        if revision == 1 {
+            a.event(Event::GroupBusy(DeviceKind::Keyboard))?;
+        } else {
+            for r in routes {
+                a.event(Event::Grabbed(r))?;
+            }
+        }
+        for _ in 0..3 {
+            next(&mut b).await?;
+        }
+        if revision == 1 {
+            assert_eq!(right_entry(), None);
+            for route in routes {
+                assert!(matches!(action(&mut bh).await?, Action::Remove(r) if r == route));
+                assert_eq!(a.pool.exact(Side::Local, route)?.stage, Stage::Home);
+            }
+        }
+    }
+    assert_eq!(right_entry(), Some(32768));
+    b.pulses.push_back((1, 10, Instant::now()));
+    b.incoming(Message::Input(Report {
+        pulse: 1,
+        route: Route { id: 7, revision: 2 },
+        events: vec![Input::Motion { x: 12, y: 1 }],
+    }))?;
+    assert!(bh.try_recv().is_err());
+    b.cursor_event(cursor::Event::Placed)?;
+    assert!(matches!(action(&mut bh).await?, Action::Inject(_, _)));
+    assert_eq!(b.pool.row(Side::Local, 7)?.stage, Stage::Home);
+    assert_eq!(b.pool.row(Side::Peer, 7)?.target(), Side::Local);
+    assert_eq!(b.pool.row(Side::Peer, 9)?.target(), Side::Local);
+    assert!(!a.cursor_event(cursor::Event::Cross(4))?);
+
+    // Both devices belong to A. The user crosses B's left edge back to A.
+    assert!(b.cursor_event(cursor::Event::Cross(12000))?);
+    next(&mut a).await?;
+    next(&mut b).await?;
+    next(&mut a).await?;
+    assert_eq!(left_entry(), Some(12000));
+    a.cursor_event(cursor::Event::Placed)?;
+    for id in [7, 9] {
+        let route = Route { id, revision: 2 };
+        assert!(matches!(action(&mut ah).await?, Action::Release(r) if r == route));
+        a.event(Event::Released(route))?;
+        next(&mut b).await?;
+        assert!(matches!(action(&mut bh).await?, Action::Remove(r) if r == route));
+        assert_eq!(b.pool.exact(Side::Peer, route)?.stage, Stage::Home);
+    }
+    b.command(Command::SetLayout(inputshare_core::Layout {
+        revision: 1,
+        ..Default::default()
+    }))
+    .await?;
+    next(&mut a).await?;
+    assert!(a.handoff.monitor.is_none() && b.handoff.monitor.is_none());
+    assert!(!a.cursor_event(cursor::Event::Cross(0))?);
     Ok(())
 }

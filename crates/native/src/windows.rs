@@ -66,6 +66,9 @@ pub struct Node {
 }
 
 impl Node {
+    pub fn attachment(&self) -> &[u8] {
+        bytes(&self.interface.instance_id)
+    }
     pub fn token(&self) -> &[u8] {
         bytes(&self.interface.token)
     }

@@ -1,12 +1,14 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use anyhow::{Context, Result, bail};
-use inputshare_core::{Access, Row, Side, Stage};
+use inputshare_core::{Access, DeviceKind, Edge, Layout, Member, Row, Side, Stage};
 use inputshare_ipc::{
     self as ipc, Command, Preferences, Snapshot, State, Theme as Appearance, address, row_id,
     row_label,
 };
-use slint::{ComponentHandle, SharedString};
+use slint::{ComponentHandle, Model, SharedString, VecModel};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -43,7 +45,16 @@ fn device(row: &Row, state: &Snapshot) -> Peripheral {
         (State::Connected, Stage::Home) => "Use here",
         _ => "",
     };
+    let member = Member {
+        host: row.host,
+        key: row.device.key,
+    };
+    let selectable = row.stage != Stage::Private
+        && member.key != [0; 16]
+        && state.rows.iter().filter(|r| member.matches(r)).count() == 1;
     Peripheral {
+        selectable,
+        selected: selectable && state.layout.members.contains(&member),
         id: row_id(row).into(),
         name: row.device.name.as_str().into(),
         kind: format!("{:?}", row.device.kind).into(),
@@ -69,6 +80,13 @@ fn peripherals(state: &Snapshot) -> (Vec<Peripheral>, Vec<Peripheral>) {
 }
 
 fn render(app: &App, state: &Snapshot) {
+    app.set_saved_edge(
+        Edge::ALL
+            .iter()
+            .position(|&edge| Some(edge) == state.layout.edge)
+            .map_or(0, |i| i as i32 + 1),
+    );
+    app.set_handoff(state.handoff.as_str().into());
     app.set_local_name(state.name.as_str().into());
     app.set_custom_name(state.preferences.name.as_str().into());
     app.set_appearance(match state.preferences.theme {
@@ -159,6 +177,67 @@ fn command(state: &Snapshot, action: &str, param: &str) -> Result<Command> {
 
 type Current = Arc<Mutex<Snapshot>>;
 
+fn group_settings(app: &App, current: Current, tx: mpsc::Sender<Command>) {
+    let revision = Rc::new(Cell::new(0));
+    let draft = revision.clone();
+    let state = current.clone();
+    let ui = app.as_weak();
+    app.on_edit_group(move || {
+        let Some(app) = ui.upgrade() else { return };
+        let snapshot = state.lock().unwrap();
+        draft.set(snapshot.layout.revision);
+        let rows: Vec<_> = snapshot
+            .rows
+            .iter()
+            .filter(|r| r.stage != Stage::Private)
+            .map(|row| device(row, &snapshot))
+            .collect();
+        app.set_group_rows(Rc::new(VecModel::from(rows)).into());
+        app.set_error("".into());
+    });
+    let ui = app.as_weak();
+    app.on_save_group(move |index| {
+        let Some(app) = ui.upgrade() else {
+            return false;
+        };
+        let state = current.lock().unwrap();
+        let edge = Edge::ALL.get((index - 1) as usize).copied();
+        let mut layout = Layout {
+            revision: revision.get(),
+            edge,
+            members: vec![],
+        };
+        if edge.is_some() {
+            let mut pointer = false;
+            for item in app.get_group_rows().iter().filter(|item| item.selected) {
+                let Some(row) = state
+                    .rows
+                    .iter()
+                    .find(|r| row_id(r) == item.id.as_str() && r.stage != Stage::Private)
+                else {
+                    app.set_error("Devices changed. Reopen Settings.".into());
+                    return false;
+                };
+                pointer |= row.device.kind != DeviceKind::Keyboard;
+                layout.members.push(Member {
+                    host: row.host,
+                    key: row.device.key,
+                });
+            }
+            if !pointer {
+                app.set_error("Select at least one shared mouse or trackpad.".into());
+                return false;
+            }
+        }
+        if tx.try_send(Command::SetLayout(layout)).is_err() {
+            app.set_error("Agent unavailable".into());
+            return false;
+        }
+        app.set_error("".into());
+        true
+    });
+}
+
 fn error(ui: &slint::Weak<App>, err: anyhow::Error) {
     let _ = ui.upgrade_in_event_loop(move |app| app.set_error(format!("{err:#}").into()));
 }
@@ -234,6 +313,7 @@ fn main() -> Result<()> {
     let current = Current::default();
     let (send, receive) = mpsc::channel(16);
     connect(app.as_weak(), current.clone(), receive)?;
+    group_settings(&app, current.clone(), send.clone());
     let config = send.clone();
     let ui = app.as_weak();
     app.on_save_settings(move |name, index| {
@@ -307,6 +387,7 @@ mod tests {
     fn row(access: Access, host: Side) -> Row {
         Row::new(
             Device {
+                key: [7; 16],
                 id: 7,
                 name: "Mouse".into(),
                 kind: DeviceKind::Mouse,

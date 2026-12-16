@@ -8,7 +8,7 @@ enum { IS_INTERNAL = 1, IS_USB, IS_BLUETOOTH };
 enum { IS_AVAILABLE = 0, IS_RESTRICTED, IS_UNSUPPORTED };
 
 typedef struct {
-    char path[512], node[256], group[512], name[256], seat[64];
+    char path[512], node[256], group[512], name[256], seat[64], attachment[512];
     uint32_t kind, bus, access;
 } is_device;
 

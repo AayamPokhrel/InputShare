@@ -1,9 +1,11 @@
 mod device;
 mod event;
+mod handoff;
 mod routing;
 
 pub use device::*;
 pub use event::*;
+pub use handoff::*;
 pub use routing::*;
 
 pub const MAX_DEVICES: usize = 64;

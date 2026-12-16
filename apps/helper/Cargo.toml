@@ -10,6 +10,7 @@ inputshare-native.workspace = true
 inputshare-ipc.workspace = true
 anyhow.workspace = true
 getrandom = "0.4"
+sha2 = "0.11"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true

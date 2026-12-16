@@ -1,5 +1,7 @@
-use crate::{identity::Store, pool::Pool, worker::Worker};
+mod handoff;
+use crate::{cursor, identity::Store, pool::Pool, worker::Worker};
 use anyhow::{Context, Result, bail, ensure};
+use handoff::Handoff;
 use inputshare_core::{Access, DeviceKind, LEASE, Route, Side, Stage, display_name, valid_report};
 use inputshare_ipc::{Action, Command, Event, Snapshot, State};
 use inputshare_protocol::{Control, Report};
@@ -44,7 +46,7 @@ fn windows_idle_notice(devices: &[inputshare_core::Device]) -> String {
 
 enum Job {
     Candidate(Vec<u8>),
-    Session(Link, Control),
+    Session(Box<Link>, Control),
 }
 
 pub struct Agent {
@@ -64,6 +66,9 @@ pub struct Agent {
     last_ack: u64,
     peer_pulse: u64,
     release_confirmed: bool,
+    handoff: Handoff,
+    #[cfg(target_os = "linux")]
+    warm: [bool; 2],
 }
 
 impl Agent {
@@ -103,6 +108,9 @@ impl Agent {
             last_ack: 0,
             peer_pulse: 0,
             release_confirmed: false,
+            handoff: Handoff::default(),
+            #[cfg(target_os = "linux")]
+            warm: [false; 2],
         }
     }
 
@@ -121,10 +129,17 @@ impl Agent {
             rows: self.pool.rows.clone(),
             peer: self.peer.clone(),
             notice: self.notice.clone(),
+            layout: self.handoff.layout.clone(),
+            handoff: self.handoff_status(),
         }
     }
 
     fn close(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.warm = [false; 2];
+        }
+        self.handoff = Handoff::default();
         self.jobs = JoinSet::new();
         self.link = None;
         self.peer = None;
@@ -174,6 +189,7 @@ impl Agent {
     pub async fn command(&mut self, cmd: Command) -> Result<()> {
         match cmd {
             Command::Status | Command::Watch => return Ok(()),
+            Command::SetLayout(layout) => self.configure_layout(layout)?,
             Command::Configure(preferences) => {
                 ensure!(self.idle(), "Stop sharing before changing settings");
                 self.store.configure(preferences)?;
@@ -286,7 +302,7 @@ impl Agent {
                 self.jobs.spawn(async move {
                     let (link, hello) =
                         inputshare_transport::open(&identity, &pin, addr, listen, hello).await?;
-                    Ok(Job::Session(link, hello))
+                    Ok(Job::Session(Box::new(link), hello))
                 });
                 self.state = if listen {
                     State::Listening
@@ -304,6 +320,7 @@ impl Agent {
                 route,
                 target,
             } => {
+                ensure!(!self.handoff.busy(), "Screen handoff in progress");
                 ensure!(
                     self.state == State::Connected,
                     "Connect both computers first"
@@ -357,7 +374,11 @@ impl Agent {
                     self.pool.offer(device)?;
                 }
                 self.peer = Some(display_name(&name, "Peer"));
-                self.link = Some(link);
+                self.link = Some(*link);
+                self.handoff.layout = self.store.layout.clone();
+                if self.handoff.layout.revision > 0 {
+                    self.send(Control::Layout(self.handoff.layout.clone()))?;
+                }
                 self.worker.send(Action::Arm)?;
                 self.notice = "Starting session".into();
             }
@@ -426,7 +447,9 @@ impl Agent {
                 ensure!(row.stage == Stage::Ready, "Unexpected capture");
                 row.stage = Stage::Forwarding;
                 self.send(Control::Active(r))?;
+                self.group_grabbed(r)?;
             }
+            Event::GroupBusy(kind) => self.group_busy(kind)?,
             Event::Released(r) | Event::Busy(r) => {
                 let row = self.pool.exact(Side::Local, r)?;
                 if matches!(event, Event::Busy(_)) {
@@ -477,6 +500,23 @@ impl Agent {
             .send(Action::Inject(report.route, report.events))
     }
 
+    fn flush_ready(&mut self) -> Result<()> {
+        for _ in 0..self.early_reports.len() {
+            let (report, queued) = self.early_reports.pop_front().unwrap();
+            let row = self.pool.exact(Side::Peer, report.route)?;
+            if row.accepts(report.route) && !self.handoff.holds(row) {
+                ensure!(
+                    queued.elapsed() < inputshare_core::HEARTBEAT,
+                    "Stale pending input"
+                );
+                self.inject(report)?;
+            } else {
+                self.early_reports.push_back((report, queued));
+            }
+        }
+        Ok(())
+    }
+
     fn incoming(&mut self, message: Message) -> Result<bool> {
         let c = match message {
             Message::Input(report) => {
@@ -489,9 +529,9 @@ impl Agent {
                     valid_report(&report.events, row.device.kind),
                     "Invalid incoming report"
                 );
-                if awaiting_commit {
-                    // Independent QUIC streams can deliver input ahead of Active.
-                    // Never inject it until the host commits this exact revision.
+                if awaiting_commit || self.handoff.holds(row) {
+                    // QUIC may deliver reports before Active. A group also has
+                    // to wait for cursor placement before the first click.
                     ensure!(self.early_reports.len() < 128, "Pending input queue full");
                     self.fresh(report.pulse)?;
                     self.early_reports.push_back((report, Instant::now()));
@@ -503,6 +543,19 @@ impl Agent {
             Message::Control(c) => c,
         };
         match c {
+            Control::Layout(layout) => self.receive_layout(layout)?,
+            Control::CursorReady { revision, ready } => {
+                if revision == self.handoff.layout.revision {
+                    self.handoff.peer_ready = ready;
+                }
+            }
+            Control::Cross {
+                revision,
+                position,
+                routes,
+            } => self.accept_cross(revision, position, routes)?,
+            Control::AcceptCross(accepted) => self.begin_cross(accepted)?,
+            Control::FinishCross(success) => self.finish_cross(success)?,
             Control::Ping(n) => {
                 ensure!(n > self.peer_pulse, "Invalid heartbeat");
                 self.peer_pulse = n;
@@ -525,25 +578,14 @@ impl Agent {
             Control::Ready(r) => {
                 let row = self.pool.exact(Side::Local, r)?;
                 ensure!(row.stage == Stage::Preparing, "Unexpected target readiness");
-                self.worker.send(Action::Grab(r))?;
                 row.stage = Stage::Ready;
+                self.grab_ready(r)?;
             }
             Control::Active(r) => {
                 let row = self.pool.exact(Side::Peer, r)?;
                 ensure!(row.stage == Stage::Ready, "Unexpected route activation");
                 row.stage = Stage::Forwarding;
-                for _ in 0..self.early_reports.len() {
-                    let (report, queued) = self.early_reports.pop_front().unwrap();
-                    if report.route == r {
-                        ensure!(
-                            queued.elapsed() < inputshare_core::HEARTBEAT,
-                            "Stale pending input"
-                        );
-                        self.inject(report)?;
-                    } else {
-                        self.early_reports.push_back((report, queued));
-                    }
-                }
+                self.flush_ready()?;
             }
             Control::Home(r) => {
                 let row = self.pool.exact(Side::Peer, r)?;
@@ -563,6 +605,7 @@ impl Agent {
 
     pub async fn next(&mut self) -> Result<bool> {
         tokio::select! {
+            event = cursor::Monitor::next(&mut self.handoff.monitor) => self.cursor_event(event),
             event = self.worker.next() => self.event(event?),
             Some(job) = self.jobs.join_next() => { self.job(job??)?; Ok(true) },
             msg = async {
@@ -575,6 +618,7 @@ impl Agent {
     }
 
     pub fn check(&mut self) -> Result<()> {
+        self.check_handoff()?;
         ensure!(
             self.verify_until.is_none_or(|t| t > Instant::now()),
             "Pairing expired"

@@ -41,6 +41,7 @@ pub enum Access {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     pub id: DeviceId,
+    pub key: [u8; 16],
     pub name: String,
     pub kind: DeviceKind,
     pub bus: Bus,
