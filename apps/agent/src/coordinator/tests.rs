@@ -236,3 +236,42 @@ async fn helper_stop_tracks_release_confirmation() -> Result<()> {
     assert!(!agent.release_confirmed);
     Ok(())
 }
+
+#[tokio::test]
+async fn sustained_input_burst_does_not_overflow_control_queue() -> Result<()> {
+    let a = inputshare_transport::Identity::generate()?;
+    let b = inputshare_transport::Identity::generate()?;
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+    let hello = || Control::Hello {
+        name: "test".into(),
+        devices: vec![],
+    };
+    let (listener, client) = tokio::join!(biased;
+        inputshare_transport::open(&a, &b.cert, addr, true, hello()),
+        inputshare_transport::open(&b, &a.cert, addr, false, hello()));
+    let (mut server, _) = listener?;
+    let (client, _) = client?;
+
+    let route = Route { id: 1, revision: 1 };
+    for i in 0..600u32 {
+        client.send(Message::Input(Report {
+            route,
+            events: vec![Input::Motion { x: 1, y: 0 }],
+            pulse: u64::from(i),
+        }))?;
+    }
+    client.send(Message::Control(Control::Ping(777)))?;
+
+    let mut saw_ping = false;
+    let mut received_inputs = 0u32;
+    for _ in 0..601 {
+        match tokio::time::timeout(Duration::from_secs(5), server.next()).await?? {
+            Message::Control(Control::Ping(777)) => saw_ping = true,
+            Message::Input(_) => received_inputs += 1,
+            _ => {}
+        }
+    }
+    assert!(saw_ping);
+    assert_eq!(received_inputs, 600);
+    Ok(())
+}

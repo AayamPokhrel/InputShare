@@ -12,8 +12,6 @@ pub enum Message {
     Input(Report),
 }
 
-type Queue = mpsc::Sender<Message>;
-
 struct Budget {
     start: Instant,
     controls: usize,
@@ -48,8 +46,10 @@ pub struct Link {
     connection: Connection,
     _endpoint: Endpoint,
     tasks: JoinSet<Result<()>>,
-    outgoing: mpsc::Sender<(Instant, Message)>,
-    incoming: mpsc::Receiver<Message>,
+    control_out: mpsc::Sender<Control>,
+    input_out: mpsc::Sender<(Instant, Report)>,
+    control_in: mpsc::Receiver<Control>,
+    input_in: mpsc::Receiver<Report>,
     budget: Budget,
 }
 
@@ -60,41 +60,48 @@ impl Link {
         tx: SendStream,
         rx: RecvStream,
     ) -> Self {
-        let (outgoing, commands) = mpsc::channel(256);
-        let (events, incoming) = mpsc::channel(256);
+        let (control_out, control_cmds) = mpsc::channel(256);
+        let (input_out, input_cmds) = mpsc::channel(1024);
+        let (control_tx, control_in) = mpsc::channel(256);
+        let (input_tx, input_in) = mpsc::channel(512);
         let mut tasks = JoinSet::new();
-        tasks.spawn(writer(connection.clone(), tx, commands));
-        tasks.spawn(controls(rx, events.clone()));
-        tasks.spawn(inputs(connection.clone(), events));
+        tasks.spawn(writer(connection.clone(), tx, control_cmds, input_cmds));
+        tasks.spawn(controls(rx, control_tx));
+        tasks.spawn(inputs(connection.clone(), input_tx));
         Self {
             connection,
             _endpoint: endpoint,
             tasks,
-            outgoing,
-            incoming,
+            control_out,
+            input_out,
+            control_in,
+            input_in,
             budget: Budget::new(),
         }
     }
 
     pub fn send(&self, msg: Message) -> Result<()> {
-        self.outgoing
-            .try_send((Instant::now(), msg))
-            .map_err(|_| anyhow::anyhow!("Peer queue full or closed"))
+        let ok = match msg {
+            Message::Control(c) => self.control_out.try_send(c).is_ok(),
+            Message::Input(r) => self.input_out.try_send((Instant::now(), r)).is_ok(),
+        };
+        ensure!(ok, "Peer queue full or closed");
+        Ok(())
     }
 
     pub async fn next(&mut self) -> Result<Message> {
-        tokio::select! {
-            item = self.incoming.recv() => {
-                let message = item.context("Peer disconnected")?;
-                self.budget.charge(&message)?;
-                Ok(message)
-            }
+        let message = tokio::select! {
+            biased;
+            item = self.control_in.recv() => Message::Control(item.context("Peer disconnected")?),
+            item = self.input_in.recv() => Message::Input(item.context("Peer disconnected")?),
             result = self.tasks.join_next() => {
                 let joined = result.context("Transport closed")?;
                 joined??;
                 bail!("Peer closed the session")
             }
-        }
+        };
+        self.budget.charge(&message)?;
+        Ok(message)
     }
 }
 
@@ -105,16 +112,16 @@ impl Drop for Link {
     }
 }
 
-async fn controls(mut rx: RecvStream, events: Queue) -> Result<()> {
+async fn controls(mut rx: RecvStream, events: mpsc::Sender<Control>) -> Result<()> {
     loop {
         let message = decode(&read_frame(&mut rx, MAX_PACKET).await?)?;
-        events
-            .try_send(Message::Control(message))
-            .map_err(|_| anyhow::anyhow!("Control queue overflow"))?;
+        if events.send(message).await.is_err() {
+            return Ok(());
+        }
     }
 }
 
-async fn read_reports(mut stream: RecvStream, events: Queue) -> Result<()> {
+async fn read_reports(mut stream: RecvStream, events: mpsc::Sender<Report>) -> Result<()> {
     let mut route = None;
     let mut buf = [0; 2048];
     loop {
@@ -131,13 +138,13 @@ async fn read_reports(mut stream: RecvStream, events: Queue) -> Result<()> {
             *route.get_or_insert(report.route) == report.route,
             "Input stream changed route"
         );
-        events
-            .try_send(Message::Input(report))
-            .map_err(|_| anyhow::anyhow!("Input queue overflow"))?;
+        if events.send(report).await.is_err() {
+            return Ok(());
+        }
     }
 }
 
-async fn inputs(connection: Connection, events: Queue) -> Result<()> {
+async fn inputs(connection: Connection, events: mpsc::Sender<Report>) -> Result<()> {
     let mut readers = JoinSet::new();
     loop {
         tokio::select! {
@@ -153,11 +160,29 @@ async fn inputs(connection: Connection, events: Queue) -> Result<()> {
 async fn writer(
     connection: Connection,
     mut ctrl: SendStream,
-    mut commands: mpsc::Receiver<(Instant, Message)>,
+    mut controls: mpsc::Receiver<Control>,
+    mut inputs: mpsc::Receiver<(Instant, Report)>,
 ) -> Result<()> {
     let mut streams: HashMap<u32, (u32, SendStream)> = HashMap::new();
     let mut buf = [0; 1024];
-    while let Some((queued, message)) = commands.recv().await {
+    loop {
+        let message = tokio::select! {
+            biased;
+            ctrl = controls.recv() => match ctrl {
+                Some(c) => Message::Control(c),
+                None => return Ok(()),
+            },
+            item = inputs.recv() => match item {
+                Some((queued, report)) => {
+                    ensure!(
+                        queued.elapsed() < Duration::from_millis(500),
+                        "Input backlog"
+                    );
+                    Message::Input(report)
+                }
+                None => return Ok(()),
+            },
+        };
         match message {
             Message::Control(c) => {
                 if let Control::Home(route) = &c
@@ -168,10 +193,6 @@ async fn writer(
                 write_frame(&mut ctrl, &encode(&c)?).await?;
             }
             Message::Input(report) => {
-                ensure!(
-                    queued.elapsed() < Duration::from_millis(250),
-                    "Input backlog"
-                );
                 let route = report.route;
                 let (revision, tx) = match streams.entry(route.id) {
                     std::collections::hash_map::Entry::Occupied(s) => s.into_mut(),
@@ -184,5 +205,4 @@ async fn writer(
             }
         }
     }
-    Ok(())
 }

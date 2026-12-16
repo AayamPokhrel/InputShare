@@ -13,7 +13,8 @@ use tokio::time::timeout;
 
 pub struct Worker {
     _pipes: JoinSet<Result<()>>,
-    tx: mpsc::Sender<Action>,
+    ctrl_tx: mpsc::Sender<Action>,
+    inject_tx: mpsc::Sender<Action>,
     rx: mpsc::Receiver<Event>,
     child: Option<Child>,
     stop: Option<oneshot::Sender<()>>,
@@ -60,15 +61,20 @@ impl Worker {
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let mut pipes = JoinSet::new();
-        let (tx, mut commands) = mpsc::channel::<Action>(128);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Action>(256);
+        let (inject_tx, mut inject_rx) = mpsc::channel::<Action>(1024);
         let (stop, mut stopping) = oneshot::channel();
-        let (events, rx) = mpsc::channel(128);
+        let (events, rx) = mpsc::channel(256);
         pipes.spawn(async move {
             loop {
                 let cmd = tokio::select! {
                     biased;
                     _ = &mut stopping => break,
-                    cmd = commands.recv() => match cmd {
+                    cmd = ctrl_rx.recv() => match cmd {
+                        Some(cmd) => cmd,
+                        None => break,
+                    },
+                    cmd = inject_rx.recv() => match cmd {
                         Some(cmd) => cmd,
                         None => break,
                     },
@@ -87,7 +93,8 @@ impl Worker {
         });
         Ok(Self {
             _pipes: pipes,
-            tx,
+            ctrl_tx,
+            inject_tx,
             rx,
             child: Some(child),
             stop: Some(stop),
@@ -102,8 +109,12 @@ impl Worker {
     }
 
     pub fn send(&self, action: Action) -> Result<()> {
-        self.tx
-            .try_send(action)
+        let tx = if matches!(action, Action::Inject(..)) {
+            &self.inject_tx
+        } else {
+            &self.ctrl_tx
+        };
+        tx.try_send(action)
             .map_err(|_| anyhow::anyhow!("Input helper busy or closed"))
     }
 
@@ -137,12 +148,13 @@ impl Worker {
 
     #[cfg(test)]
     pub fn simulated() -> (Self, mpsc::Receiver<Action>, mpsc::Sender<Event>) {
-        let (tx, commands) = mpsc::channel(128);
-        let (events, rx) = mpsc::channel(128);
+        let (ctrl_tx, commands) = mpsc::channel(1024);
+        let (events, rx) = mpsc::channel(256);
         (
             Self {
                 _pipes: JoinSet::new(),
-                tx,
+                inject_tx: ctrl_tx.clone(),
+                ctrl_tx,
                 rx,
                 child: None,
                 stop: None,
