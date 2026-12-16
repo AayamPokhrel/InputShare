@@ -26,7 +26,10 @@ jobs:
           if ((Get-FileHash $zip).Hash -ne 'c393d03dfb640b5c92f546b32f6770ef68cd3aaf691956e7d66d8e2c28a1b55e') { throw "Unexpected WDK package" }
           tar -xf $zip -C $kit --strip-components 1 c
           if ($LASTEXITCODE) { throw "WDK extraction failed" }
-          choco install innosetup --version 6.4.3 --yes --no-progress
+          if (!(Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and
+              !(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+          }
       - name: Test the agent and routing protocol
         run: cargo test --locked -p inputshare-agent -p inputshare-core -p inputshare-protocol -p inputshare-transport
       - name: Build the x64 installer and portable archive
