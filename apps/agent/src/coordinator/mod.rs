@@ -30,7 +30,7 @@ use inputshare_core::{
     Route, Side, Stage, TransportPath, TransportRole, display_name, elect_role,
     match_approved_devices, normalize_ip, valid_report,
 };
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use inputshare_ipc::SupervisorInit;
 use inputshare_ipc::{
     Action, CandidateSummary, Capabilities, Command, Event, HelperStopCause, LinkedOverlayInfo,

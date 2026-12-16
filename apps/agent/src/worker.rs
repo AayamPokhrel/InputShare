@@ -3,7 +3,7 @@ use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 use inputshare_core::ReleaseOutcome;
 use inputshare_ipc::{Action, Event, HelperStopCause, SupervisorAction, read, write};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use inputshare_ipc::{SupervisorEvent, SupervisorInit};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;

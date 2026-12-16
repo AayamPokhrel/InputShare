@@ -316,6 +316,11 @@ async fn upgrade_from_v1_0_0_and_corrupt_connection_settings() -> Result<()> {
                 .open(&conn_path)?;
             std::io::Write::write_all(&mut f, &bad)?;
         }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&conn_path);
+            std::fs::write(&conn_path, &bad)?;
+        }
         let s = Store::at(dir.clone())?;
         assert!(s.settings_warning.is_some());
         assert!(!s.connection.auto_reconnect);
