@@ -63,6 +63,7 @@ pub struct Agent {
     early_reports: VecDeque<(Report, Instant)>,
     last_ack: u64,
     peer_pulse: u64,
+    release_confirmed: bool,
 }
 
 impl Agent {
@@ -101,6 +102,7 @@ impl Agent {
             early_reports: VecDeque::new(),
             last_ack: 0,
             peer_pulse: 0,
+            release_confirmed: false,
         }
     }
 
@@ -132,15 +134,17 @@ impl Agent {
         self.early_reports.clear();
         self.last_ack = 0;
         self.peer_pulse = 0;
+        self.release_confirmed = false;
         self.pool = Pool::default();
         self.state = State::Starting;
     }
 
     pub async fn reset(&mut self, reason: String) -> Result<()> {
         let armed = self.link.is_some();
+        let confirmed = self.release_confirmed;
         let release = self.shutdown().await;
         self.notice = match release {
-            Err(e) if armed => format!("{reason}. Release unconfirmed. {e:#}"),
+            Err(e) if armed && !confirmed => format!("{reason}. Release unconfirmed. {e:#}"),
             _ => reason,
         };
         self.worker = Worker::launch(false)?;
@@ -402,7 +406,7 @@ impl Agent {
             Event::Pulse(stamp) => {
                 let sequence = self.pulses.back().map_or(1, |(seq, _, _)| seq + 1);
                 self.pulses.push_back((sequence, stamp, Instant::now()));
-                if self.pulses.len() > 5 {
+                if self.pulses.len() > 16 {
                     self.pulses.pop_front();
                 }
                 self.send(Control::Ping(sequence))?;
@@ -451,7 +455,10 @@ impl Agent {
                     }))?;
                 return Ok(false);
             }
-            Event::Stopped(reason) => bail!("{reason}"),
+            Event::Stopped(reason) => {
+                self.release_confirmed = !reason.contains("Could not confirm input release");
+                bail!("{reason}")
+            }
         }
         Ok(true)
     }

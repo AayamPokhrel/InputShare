@@ -109,7 +109,7 @@ fn transport() -> Arc<TransportConfig> {
         .max_concurrent_uni_streams(64u32.into())
         .receive_window((512 * 1024u32).into())
         .stream_receive_window((128 * 1024u32).into())
-        .max_idle_timeout(Some(Duration::from_secs(4).try_into().unwrap()))
+        .max_idle_timeout(Some(Duration::from_secs(6).try_into().unwrap()))
         .datagram_receive_buffer_size(None);
     Arc::new(cfg)
 }

@@ -217,3 +217,22 @@ async fn bidirectional_routes_over_quic() -> Result<()> {
     assert!(next(&mut b).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn helper_stop_tracks_release_confirmation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut agent, _, _) = setup(root.path(), "a").await?;
+    assert!(agent.event(Event::Stopped("Peer timeout".into())).is_err());
+    assert!(agent.release_confirmed);
+    agent.close();
+    assert!(!agent.release_confirmed);
+    assert!(
+        agent
+            .event(Event::Stopped(
+                "Peer timeout. Could not confirm input release: failed".into()
+            ))
+            .is_err()
+    );
+    assert!(!agent.release_confirmed);
+    Ok(())
+}

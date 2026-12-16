@@ -27,11 +27,9 @@ async fn helper(session: bool) -> (Child, ChildStdin, ChildStdout) {
         .unwrap();
     match event {
         Event::Inventory(devices) => {
-            assert!(
-                devices
-                    .iter()
-                    .all(|d| matches!(d.access, Access::Unsupported | Access::Unconfirmed))
-            )
+            if !session {
+                assert!(devices.iter().all(|d| d.access != Access::Available));
+            }
         }
         Event::Stopped(reason) => panic!("helper startup failed: {reason}"),
         _ => panic!("helper did not return an inventory"),

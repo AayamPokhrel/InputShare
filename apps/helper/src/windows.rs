@@ -60,7 +60,11 @@ pub(super) fn start() -> Result<()> {
             Ok(true) => continue,
             Ok(false) => return routes.release_all(),
             Err(err) => {
-                let _ = routes.release_all();
+                if let Err(release_err) = routes.release_all() {
+                    return Err(anyhow::anyhow!(
+                        "{err:#}. Could not confirm input release: {release_err:#}"
+                    ));
+                }
                 return Err(err);
             }
         }
@@ -146,7 +150,7 @@ fn run_step(
                         active.renew(stamp)?;
                         let failsafe = active.failsafe();
                         session.watchdog(failsafe)?;
-                        let remaining = failsafe.saturating_sub(now()).clamp(200, 1500) as u32;
+                        let remaining = failsafe.saturating_sub(now()).clamp(200, 3500) as u32;
                         for (_, capture) in routes.captures.values() {
                             capture.renew(remaining)?;
                         }

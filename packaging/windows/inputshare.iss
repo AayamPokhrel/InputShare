@@ -1,5 +1,5 @@
 #ifndef ProductVersion
-  #define ProductVersion "0.2.3"
+  #define ProductVersion "0.2.4"
 #endif
 #ifndef TargetArch
   #define TargetArch "x64"

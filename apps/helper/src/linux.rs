@@ -6,19 +6,33 @@ use std::os::fd::AsFd;
 use std::time::Duration;
 
 fn run(session: Option<Session>) -> Result<()> {
+    let mut routes = Routes::default();
+    match run_loop(session.as_ref(), &mut routes) {
+        Ok(()) => routes.release_all(),
+        Err(err) => {
+            if let Err(release_err) = routes.release_all() {
+                return Err(anyhow::anyhow!(
+                    "{err:#}. Could not confirm input release: {release_err:#}"
+                ));
+            }
+            Err(err)
+        }
+    }
+}
+
+fn run_loop(session: Option<&Session>, routes: &mut Routes) -> Result<()> {
     let mut stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut monitor = Monitor::open()?;
     let mut devices = Devices::new()?;
-    let mut routes = Routes::default();
     let mut lease: Option<Lease> = None;
     let mut next_check = now() + PERIOD;
     let mut next_keys = now();
     let arm_limit = now() + 180_000;
-    send(Event::Inventory(devices.refresh(session.as_ref())?))?;
+    send(Event::Inventory(devices.refresh(session)?))?;
 
     loop {
         let time = now();
-        if let Some(session) = &session {
+        if let Some(session) = session {
             if time >= next_check {
                 session
                     .check()
@@ -43,7 +57,7 @@ fn run(session: Option<Session>) -> Result<()> {
             PollFd::new(&stdin, PollFlags::IN),
             PollFd::new(&monitor, PollFlags::IN),
         ];
-        if let Some(session) = &session {
+        if let Some(session) = session {
             fds.push(PollFd::from_borrowed_fd(
                 session.signal_fd()?,
                 PollFlags::IN,
@@ -56,7 +70,7 @@ fn run(session: Option<Session>) -> Result<()> {
                 .values()
                 .map(|(_, c)| PollFd::new(c, PollFlags::IN)),
         );
-        let wait = session.as_ref().map(|_| {
+        let wait = session.map(|_| {
             let until = if lease.is_some() {
                 next_keys.min(next_check)
             } else {
@@ -73,7 +87,7 @@ fn run(session: Option<Session>) -> Result<()> {
             Ok(_) => {}
         }
         if fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR) {
-            return routes.release_all();
+            return Ok(());
         }
         let command = fds[0].revents().contains(PollFlags::IN);
         let changed = !fds[1].revents().is_empty();
@@ -86,23 +100,23 @@ fn run(session: Option<Session>) -> Result<()> {
             .collect();
         drop(fds);
 
-        if session_changed && let Some(session) = &session {
+        if session_changed && let Some(session) = session {
             session
                 .check()
                 .context("Desktop locked, suspended or inactive")?;
         }
         if changed && monitor.changed()? {
-            send(Event::Inventory(devices.refresh(session.as_ref())?))?;
+            send(Event::Inventory(devices.refresh(session)?))?;
         }
         if command {
             let action = match read_sync(&mut stdin) {
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return routes.release_all(),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 result => result?,
             };
             if matches!(action, Action::Stop) {
-                return routes.release_all();
+                return Ok(());
             }
-            let session = session.as_ref().context("Read-only inventory")?;
+            let session = session.context("Read-only inventory")?;
             match action {
                 Action::Arm if lease.is_none() => {
                     session.check()?;

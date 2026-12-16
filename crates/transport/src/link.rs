@@ -158,10 +158,6 @@ async fn writer(
     let mut streams: HashMap<u32, (u32, SendStream)> = HashMap::new();
     let mut buf = [0; 1024];
     while let Some((queued, message)) = commands.recv().await {
-        ensure!(
-            queued.elapsed() < Duration::from_millis(250),
-            "Input backlog"
-        );
         match message {
             Message::Control(c) => {
                 if let Control::Home(route) = &c
@@ -172,6 +168,10 @@ async fn writer(
                 write_frame(&mut ctrl, &encode(&c)?).await?;
             }
             Message::Input(report) => {
+                ensure!(
+                    queued.elapsed() < Duration::from_millis(250),
+                    "Input backlog"
+                );
                 let route = report.route;
                 let (revision, tx) = match streams.entry(route.id) {
                     std::collections::hash_map::Entry::Occupied(s) => s.into_mut(),
