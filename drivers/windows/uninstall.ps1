@@ -2,18 +2,27 @@
 $ErrorActionPreference = 'Stop'
 
 $Classes = @(
-    'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E96B-E325-11CE-BFC1-08002BE10318}',
-    'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E96F-E325-11CE-BFC1-08002BE10318}'
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E96B-E325-11CE-BFC1-08002BE10318}'; Base = 'kbdclass' },
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E96F-E325-11CE-BFC1-08002BE10318}'; Base = 'mouclass' }
 )
 
-foreach ($Path in $Classes) {
-    $Current = (Get-ItemProperty -Path $Path -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters
+foreach ($Entry in $Classes) {
+    $Current = (Get-ItemProperty -Path $Entry.Path -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters
     if ($Current) {
-        $Updated = @($Current | Where-Object { $_ -and $_ -ne 'inputshare_filter' })
+        $Updated = [System.Collections.Generic.List[string]]::new()
+        foreach ($Item in @($Current)) {
+            if (-not $Item -or $Item -eq 'inputshare_filter') {
+                continue
+            }
+            $Clean = if ($Item -eq ('inputshare_filter' + $Entry.Base)) { $Entry.Base } else { $Item }
+            if (-not $Updated.Contains($Clean)) {
+                $Updated.Add($Clean)
+            }
+        }
         if ($Updated.Count -gt 0) {
-            Set-ItemProperty -Path $Path -Name UpperFilters -Value ([string[]]$Updated) -Type MultiString
+            Set-ItemProperty -Path $Entry.Path -Name UpperFilters -Value ([string[]]$Updated.ToArray()) -Type MultiString
         } else {
-            Remove-ItemProperty -Path $Path -Name UpperFilters -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $Entry.Path -Name UpperFilters -ErrorAction SilentlyContinue
         }
     }
 }

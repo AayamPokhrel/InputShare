@@ -599,17 +599,18 @@ VOID FilterEvtIoInternalDeviceControl(
             stack->Parameters.DeviceIoControl.Type3InputBuffer != NULL) {
             PCONNECT_DATA connectData =
                 (PCONNECT_DATA)stack->Parameters.DeviceIoControl.Type3InputBuffer;
+            PVOID expectedService = (ioControlCode == IOCTL_INTERNAL_KEYBOARD_CONNECT)
+                ? (PVOID)FilterKeyboardServiceCallback
+                : (PVOID)FilterMouseServiceCallback;
             WdfSpinLockAcquire(ctx->Lock);
-            if (!ctx->Connected) {
+            if (connectData->ClassService != expectedService) {
                 ctx->UpperConnectData = *connectData;
                 ctx->Kind = (ioControlCode == IOCTL_INTERNAL_KEYBOARD_CONNECT)
                     ? INPUTSHARE_KIND_KEYBOARD
                     : INPUTSHARE_KIND_MOUSE;
                 ctx->Connected = TRUE;
                 connectData->ClassDeviceObject = WdfDeviceWdmGetDeviceObject(device);
-                connectData->ClassService = (ioControlCode == IOCTL_INTERNAL_KEYBOARD_CONNECT)
-                    ? (PVOID)FilterKeyboardServiceCallback
-                    : (PVOID)FilterMouseServiceCallback;
+                connectData->ClassService = expectedService;
             }
             WdfSpinLockRelease(ctx->Lock);
         }
@@ -1127,6 +1128,7 @@ NTSTATUS FilterEvtDeviceAdd(
 
     WDF_IO_QUEUE_CONFIG ioConfig;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&ioConfig, WdfIoQueueDispatchParallel);
+    ioConfig.PowerManaged = WdfFalse;
     ioConfig.EvtIoInternalDeviceControl = FilterEvtIoInternalDeviceControl;
     status = WdfIoQueueCreate(device, &ioConfig, WDF_NO_OBJECT_ATTRIBUTES, NULL);
     if (!NT_SUCCESS(status)) {
@@ -1136,14 +1138,9 @@ NTSTATUS FilterEvtDeviceAdd(
     WdfWaitLockAcquire(g_GlobalLock, NULL);
     InsertTailList(&g_DeviceList, &ctx->Link);
     g_DeviceCount++;
-    status = EnsureControlDeviceLocked();
-    if (!NT_SUCCESS(status)) {
-        RemoveEntryList(&ctx->Link);
-        InitializeListHead(&ctx->Link);
-        g_DeviceCount--;
-    }
+    (VOID)EnsureControlDeviceLocked();
     WdfWaitLockRelease(g_GlobalLock);
-    return status;
+    return STATUS_SUCCESS;
 }
 
 VOID FilterEvtDriverUnload(_In_ WDFDRIVER driver) {

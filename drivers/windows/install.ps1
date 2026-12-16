@@ -47,19 +47,36 @@ $Classes = @(
 
 foreach ($Entry in $Classes) {
     $Current = (Get-ItemProperty -Path $Entry.Path -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters
-    $List = @()
-    if ($Current) {
-        $List = @($Current | Where-Object { $_ -and $_ -ne 'inputshare_filter' })
+    $Updated = [System.Collections.Generic.List[string]]::new()
+    $Inserted = $false
+    foreach ($Item in @($Current)) {
+        if (-not $Item -or $Item -eq 'inputshare_filter') {
+            continue
+        }
+        $Clean = if ($Item -eq ('inputshare_filter' + $Entry.Base)) { $Entry.Base } else { $Item }
+        if ($Clean -eq $Entry.Base -and -not $Inserted) {
+            $Updated.Add('inputshare_filter')
+            $Inserted = $true
+        }
+        if (-not $Updated.Contains($Clean)) {
+            $Updated.Add($Clean)
+        }
     }
-    $Idx = [Array]::IndexOf($List, $Entry.Base)
-    if ($Idx -ge 0) {
-        $Before = if ($Idx -gt 0) { $List[0..($Idx - 1)] } else { @() }
-        $After = $List[$Idx..($List.Count - 1)]
-        $Updated = @($Before + 'inputshare_filter' + $After)
-    } else {
-        $Updated = @('inputshare_filter') + $List
+    if (-not $Updated.Contains($Entry.Base)) {
+        if (-not $Inserted) {
+            $Updated.Add('inputshare_filter')
+            $Inserted = $true
+        }
+        $Updated.Add($Entry.Base)
     }
-    Set-ItemProperty -Path $Entry.Path -Name UpperFilters -Value ([string[]]$Updated) -Type MultiString
+    if (-not $Inserted) {
+        $Updated.Insert(0, 'inputshare_filter')
+    }
+    Set-ItemProperty -Path $Entry.Path -Name UpperFilters -Value ([string[]]$Updated.ToArray()) -Type MultiString
+    $Verify = @((Get-ItemProperty -Path $Entry.Path -Name UpperFilters -ErrorAction Stop).UpperFilters)
+    if ($Verify.Count -lt 2 -or -not ($Verify -contains 'inputshare_filter') -or -not ($Verify -contains $Entry.Base)) {
+        throw "Failed to write UpperFilters for $($Entry.Path)"
+    }
 }
 
 Write-Output 'Installed inputshare_filter.'
