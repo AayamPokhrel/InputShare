@@ -54,7 +54,7 @@ impl Agent {
         Self {
             store,
             worker,
-                name,
+            name,
             pool: Pool::default(),
             link: None,
             jobs: JoinSet::new(),
@@ -189,7 +189,12 @@ impl Agent {
                 self.state = State::Idle;
                 self.candidate = None;
                 self.verify_until = None;
-                self.notice = "Paired. Unlock input to choose which devices to share.".into();
+                self.notice = if cfg!(target_os = "windows") {
+                    "Paired. Enable receiving to connect to your peer."
+                } else {
+                    "Paired. Unlock input to choose which devices to share."
+                }
+                .into();
             }
             Command::Unlock => {
                 ensure!(
@@ -334,7 +339,7 @@ impl Agent {
                     );
                     self.state = State::Unlocked;
                     self.notice = if cfg!(target_os = "windows") {
-                        "Windows devices stay local. Receiving is enabled; Ctrl+Alt+Esc stops sharing."
+                        "Receiving is enabled. Press Ctrl+Alt+Esc to stop sharing."
                     } else {
                         "Choose devices to share. Hold Ctrl+Alt+Esc to stop."
                     }
@@ -343,7 +348,9 @@ impl Agent {
                     self.state = State::Idle;
                     #[cfg(target_os = "windows")]
                     if self.notice.is_empty() {
-                        self.notice = "Windows devices are local-only; exclusive capture requires a signed filter driver.".into();
+                        self.notice =
+                            "Windows devices stay local. Sending requires a signed filter driver."
+                                .into();
                     }
                 }
                 self.pool.inventory(devices)?;

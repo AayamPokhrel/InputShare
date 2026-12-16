@@ -2,7 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 use inputshare_core::{Access, Row, Side, Stage};
-use inputshare_ipc::{self as ipc, Command, Preferences, Snapshot, State, Theme as Appearance, address, row_id, row_label};
+use inputshare_ipc::{
+    self as ipc, Command, Preferences, Snapshot, State, Theme as Appearance, address, row_id,
+    row_label,
+};
 use slint::{ComponentHandle, SharedString};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -54,6 +57,17 @@ fn device(row: &Row, state: &Snapshot) -> Peripheral {
     }
 }
 
+fn peripherals(state: &Snapshot) -> (Vec<Peripheral>, Vec<Peripheral>) {
+    let (mut visible, extra): (Vec<_>, Vec<_>) = state
+        .rows
+        .iter()
+        .partition(|r| r.device.access != Access::Unconfirmed);
+    // Put usable devices above local-only rows. Keep the order stable during handoffs.
+    visible.sort_by_key(|r| r.device.access != Access::Available);
+    let models = |rows: Vec<&Row>| rows.into_iter().map(|r| device(r, state)).collect();
+    (models(visible), models(extra))
+}
+
 fn render(app: &App, state: &Snapshot) {
     app.set_local_name(state.name.as_str().into());
     app.set_custom_name(state.preferences.name.as_str().into());
@@ -84,17 +98,13 @@ fn render(app: &App, state: &Snapshot) {
     app.set_phase(format!("{:?}", state.state).into());
     app.set_notice(state.notice.as_str().into());
     app.set_error("".into());
-    let (visible, extra): (Vec<_>, Vec<_>) = state
-        .rows
-        .iter()
-        .partition(|r| r.device.access != Access::Unconfirmed);
-    let mut rows: Vec<_> = visible.into_iter().map(|r| device(r, state)).collect();
+    let (mut rows, extra) = peripherals(state);
     app.set_devices(rows.as_slice().into());
     if extra.is_empty() {
         app.set_show_interfaces(false);
         app.set_all_devices(Default::default());
     } else {
-        rows.extend(extra.into_iter().map(|r| device(r, state)));
+        rows.extend(extra);
         app.set_all_devices(rows.as_slice().into());
     }
 }
@@ -268,19 +278,20 @@ fn main() -> Result<()> {
             app.invoke_action("quit".into(), "".into());
         }
     });
+    app.show()?;
+    let has_tray = tray.show().is_ok();
     let ui = app.as_weak();
     app.window().on_close_requested(move || {
-        // When a tray host is present keep the emergency action available.
-        if ui
-            .upgrade()
-            .is_none_or(|app| app.get_phase() != "Connected")
+        // A listening session can become connected while the window is hidden.
+        if !has_tray
+            || ui.upgrade().is_none_or(|app| {
+                matches!(app.get_phase().as_str(), "Starting" | "Idle" | "Offline")
+            })
         {
             let _ = slint::quit_event_loop();
         }
         slint::CloseRequestResponse::HideWindow
     });
-    app.show()?;
-    let _ = tray.show();
     slint::run_event_loop()?;
     Ok(())
 }
@@ -321,6 +332,25 @@ mod tests {
         assert_eq!(model.status, "Local only");
         assert!(!model.available);
         assert!(model.action.is_empty());
+    }
+
+    #[test]
+    fn shared_devices_precede_local_only_rows_and_extras_stay_separate() {
+        let state = Snapshot {
+            state: State::Connected,
+            rows: vec![
+                row(Access::Unsupported, Side::Local),
+                row(Access::Unconfirmed, Side::Local),
+                row(Access::Available, Side::Peer),
+            ],
+            ..Snapshot::default()
+        };
+        let (rows, extra) = peripherals(&state);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].action, "Use here");
+        assert_eq!(rows[1].status, "Local only");
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].status, "Interface");
     }
 
     #[test]

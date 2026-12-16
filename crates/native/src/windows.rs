@@ -252,7 +252,9 @@ impl Session {
         open_handle(|out| unsafe { isw_session_open(ignored, out) })
             .map(Self::new)
             .map_err(|e| match e.raw_os_error() {
-                Some(170) => io::Error::other("Another receiver is active or still releasing input"),
+                Some(170) => {
+                    io::Error::other("Another receiver is active or still releasing input")
+                }
                 Some(1349) => io::Error::other("Run InputShare without administrator privileges"),
                 Some(1409) => io::Error::other("Ctrl+Alt+Esc is already in use"),
                 Some(50) => io::Error::other(

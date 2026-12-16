@@ -212,6 +212,7 @@ DWORD isw_supervise(void) {
         InterlockedCompareExchange64(&ledger->deadline, 0, 0) != 0 || !ledger_empty(ledger)) goto done;
     // A supervisor can outlive the helper after a desktop lock or rejected
     // key-up. Never let delayed cleanup cancel a newer session's held inputs.
+    SetLastError(ERROR_SUCCESS);
     receiver = CreateMutexW(NULL, FALSE, L"Local\\InputShare.Receiver.v1");
     if (!receiver) { error = GetLastError(); goto done; }
     if (GetLastError() == ERROR_ALREADY_EXISTS) { error = ERROR_BUSY; goto done; }

@@ -32,14 +32,30 @@ async fn settings_survive_restart_without_restoring_a_session() -> Result<()> {
 
     let root = tempfile::tempdir()?;
     let (mut agent, _, _) = setup(root.path(), "a").await?;
-    let prefs = Preferences { name: "Office PC".into(), theme: Theme::Dark };
-    assert!(agent.command(Command::Configure(prefs.clone())).await.is_err());
+    let prefs = Preferences {
+        name: "Office PC".into(),
+        theme: Theme::Dark,
+    };
+    assert!(
+        agent
+            .command(Command::Configure(prefs.clone()))
+            .await
+            .is_err()
+    );
     agent.close();
     agent.state = State::Idle;
     agent.command(Command::Configure(prefs.clone())).await?;
     assert_eq!(agent.snapshot().name, "Office PC");
     for name in ["bad\nname".to_owned(), "x".repeat(49)] {
-        assert!(agent.command(Command::Configure(Preferences { name, theme: Theme::Light })).await.is_err());
+        assert!(
+            agent
+                .command(Command::Configure(Preferences {
+                    name,
+                    theme: Theme::Light
+                }))
+                .await
+                .is_err()
+        );
     }
     let (worker, _, _) = Worker::simulated();
     let mut restarted = Agent::new(Store::at(root.path().join("a"))?, worker, "Default".into());
@@ -49,7 +65,9 @@ async fn settings_survive_restart_without_restoring_a_session() -> Result<()> {
     assert_eq!(snapshot.preferences, prefs);
     assert_eq!(snapshot.name, "Office PC");
     assert_eq!(snapshot.rows[0].stage, Stage::Private);
-    restarted.command(Command::Configure(Preferences::default())).await?;
+    restarted
+        .command(Command::Configure(Preferences::default()))
+        .await?;
     assert_eq!(restarted.snapshot().name, "Default");
     Ok(())
 }

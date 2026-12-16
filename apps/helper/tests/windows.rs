@@ -54,6 +54,20 @@ async fn read_only_helper_stops_cleanly() {
 }
 
 #[tokio::test]
+async fn malformed_command_is_not_an_orderly_stop() {
+    use tokio::io::AsyncWriteExt;
+    let (mut child, mut stdin, _stdout) = helper(false).await;
+    stdin.write_u32(u32::MAX).await.unwrap();
+    assert!(
+        !timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+#[tokio::test]
 async fn read_only_helper_rejects_input_access() {
     let (mut child, mut stdin, mut stdout) = helper(false).await;
     write(&mut stdin, &Action::Arm).await.unwrap();

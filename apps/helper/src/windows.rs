@@ -19,8 +19,10 @@ pub(super) fn start() -> Result<()> {
         let mut stdin = io::stdin().lock();
         loop {
             let next = read_sync::<Action>(&mut stdin);
-            let done = next.is_err() || matches!(next, Ok(Action::Stop));
-            if done {
+            let orderly = matches!(next, Ok(Action::Stop))
+                || matches!(&next, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof);
+            let done = next.is_err() || orderly;
+            if orderly {
                 cancelled.store(true, Ordering::Release);
             }
             if send_action.send(next).is_err() || done {

@@ -4,11 +4,22 @@ BINDIR = $(DESTDIR)$(PREFIX)/bin
 SHARE = $(DESTDIR)$(PREFIX)/share
 UNITDIR = $(DESTDIR)$(PREFIX)/lib/systemd/user
 BINS = inputshare inputshare-agent inputshare-helper inputshare-desktop
+ARCHDIR = $(abspath $(CARGO_TARGET_DIR))/arch
+VERSION ?= $(shell cargo pkgid --locked -p inputshare | sed 's/.*@//')
 
-.PHONY: all check install uninstall
+.PHONY: all check install uninstall arch arch-package
 
 all:
 	cargo build --workspace --locked --release
+
+arch: all
+	$(MAKE) arch-package
+
+arch-package:
+	test -n "$(VERSION)"
+	install -d "$(ARCHDIR)"
+	sed 's/@VERSION@/$(VERSION)/g' packaging/linux/PKGBUILD.in > "$(ARCHDIR)/PKGBUILD"
+	cd "$(ARCHDIR)" && INPUTSHARE_ROOT="$(CURDIR)" INPUTSHARE_TARGET="$(abspath $(CARGO_TARGET_DIR))" makepkg --clean --force
 
 check:
 	cargo fmt --all --check
@@ -17,7 +28,7 @@ check:
 
 install:
 	install -d "$(BINDIR)" "$(UNITDIR)" "$(SHARE)/licenses/inputshare"
-	install -m755 $(addprefix $(CARGO_TARGET_DIR)/release/,$(BINS)) "$(BINDIR)"
+	for bin in $(BINS); do install -m755 "$(CARGO_TARGET_DIR)/release/$$bin" "$(BINDIR)" || exit 1; done
 	install -Dm644 packaging/linux/inputshare.desktop "$(SHARE)/applications/inputshare.desktop"
 	install -Dm644 assets/inputshare.svg "$(SHARE)/icons/hicolor/scalable/apps/inputshare.svg"
 	install -m644 LICENSE "$(SHARE)/licenses/inputshare/LICENSE"

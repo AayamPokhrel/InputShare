@@ -1,0 +1,15 @@
+pkgname=inputshare
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Share selected keyboards, mice and trackpads between paired computers'
+arch=('x86_64')
+url='https://github.com/AayamPokhrel/InputShare'
+license=('MIT')
+depends=('glibc' 'libgcc' 'libevdev' 'libinput' 'systemd' 'systemd-libs' 'polkit'
+         'fontconfig' 'wayland' 'libxkbcommon' 'libxkbcommon-x11'
+         'libx11' 'libxcb' 'libxcursor' 'libxi' 'libxrandr')
+options=('!debug' '!strip')
+
+package() {
+    make -C "$INPUTSHARE_ROOT" install PREFIX=/usr DESTDIR="$pkgdir" CARGO_TARGET_DIR="$INPUTSHARE_TARGET"
+}

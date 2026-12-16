@@ -21,6 +21,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 #endif
 SourceDir=..\..
+SetupIconFile=assets\inputshare.ico
 OutputDir={#DistDir}
 OutputBaseFilename=InputShare-{#ProductVersion}-{#TargetArch}-setup
 LicenseFile=LICENSE
@@ -52,6 +53,7 @@ Name: "{autodesktop}\InputShare"; Filename: "{app}\inputshare-desktop.exe"; Task
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "InputShare"; ValueData: """{app}\inputshare-agent.exe"" --stay"; Flags: uninsdeletevalue; Tasks: startup
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "InputShare"; Flags: deletevalue; Tasks: not startup; Check: InstalledStartup
 
 [Run]
 Filename: "{app}\inputshare-desktop.exe"; Description: "Open InputShare"; Flags: nowait postinstall skipifsilent
@@ -60,58 +62,83 @@ Filename: "{app}\inputshare-desktop.exe"; Description: "Open InputShare"; Flags:
 Filename: "{app}\inputshare.exe"; Parameters: "quit"; Flags: runhidden waituntilterminated; RunOnceId: "StopSharing"
 
 [Code]
+function InstalledStartup: Boolean;
+var
+  Value: String;
+begin
+  Result := RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'InputShare', Value)
+    and (CompareText(Value, ExpandConstant('"{app}\inputshare-agent.exe" --stay')) = 0);
+end;
+
 function WithoutAppPath(Value: String; var Found: Boolean): String;
 var
   Part: String;
   Cut: Integer;
+  First: Boolean;
 begin
   Result := '';
   Found := False;
+  First := True;
+  Value := Value + ';';
   while Value <> '' do begin
     Cut := Pos(';', Value);
-    if Cut = 0 then Cut := Length(Value) + 1;
     Part := Copy(Value, 1, Cut - 1);
     Delete(Value, 1, Cut);
-    if CompareText(RemoveBackslashUnlessRoot(Trim(Part)), ExpandConstant('{app}')) = 0 then
+    if CompareText(RemoveBackslashUnlessRoot(RemoveQuotes(Trim(Part))), ExpandConstant('{app}')) = 0 then
       Found := True
     else begin
-      if Result <> '' then Result := Result + ';';
+      if not First then Result := Result + ';';
       Result := Result + Part;
+      First := False;
     end;
   end;
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  Value, Unused: String;
-  Found: Boolean;
-begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('path') then begin
-    RegQueryStringValue(HKCU, 'Environment', 'Path', Value);
-    Unused := WithoutAppPath(Value, Found);
-    if not Found then begin
-      if Value <> '' then Value := Value + ';';
-      if RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Value + ExpandConstant('{app}')) then
-        RegWriteDWordValue(HKCU, 'Software\InputShare\Installer', 'AddedPath', 1);
-    end;
-  end;
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+procedure RemoveInstalledPath;
 var
   Value: String;
   Added: Cardinal;
   Found: Boolean;
 begin
-  if (CurUninstallStep = usPostUninstall) and
-     RegQueryDWordValue(HKCU, 'Software\InputShare\Installer', 'AddedPath', Added) and
-     (Added = 1) then begin
-    if RegQueryStringValue(HKCU, 'Environment', 'Path', Value) then begin
-      Value := WithoutAppPath(Value, Found);
-      if Found then RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Value);
+  if not RegQueryDWordValue(HKCU, 'Software\InputShare\Installer', 'AddedPath', Added) then Exit;
+  if RegQueryStringValue(HKCU, 'Environment', 'Path', Value) then begin
+    Value := WithoutAppPath(Value, Found);
+    if Found then begin
+      if (Added = 2) and (Value = '') then
+        RegDeleteValue(HKCU, 'Environment', 'Path')
+      else
+        RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Value);
     end;
-    RegDeleteValue(HKCU, 'Software\InputShare\Installer', 'AddedPath');
-    RegDeleteKeyIfEmpty(HKCU, 'Software\InputShare\Installer');
-    RegDeleteKeyIfEmpty(HKCU, 'Software\InputShare');
   end;
+  RegDeleteValue(HKCU, 'Software\InputShare\Installer', 'AddedPath');
+  RegDeleteKeyIfEmpty(HKCU, 'Software\InputShare\Installer');
+  RegDeleteKeyIfEmpty(HKCU, 'Software\InputShare');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Value, Unused: String;
+  Added: Cardinal;
+  Found: Boolean;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  if WizardIsTaskSelected('path') then begin
+    Added := 1;
+    if not RegQueryStringValue(HKCU, 'Environment', 'Path', Value) then begin
+      if RegValueExists(HKCU, 'Environment', 'Path') then Exit;
+      Added := 2;
+    end;
+    Unused := WithoutAppPath(Value, Found);
+    if not Found then begin
+      if Value <> '' then Value := Value + ';';
+      if RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Value + ExpandConstant('{app}')) then
+        RegWriteDWordValue(HKCU, 'Software\InputShare\Installer', 'AddedPath', Added);
+    end;
+  end else
+    RemoveInstalledPath;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then RemoveInstalledPath;
 end;

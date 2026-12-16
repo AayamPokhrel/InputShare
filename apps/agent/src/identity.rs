@@ -115,7 +115,10 @@ impl Store {
                 && preferences.name.chars().count() <= 48,
             "Use up to 48 printable characters for the computer name"
         );
-        save(&self.path.join("preferences"), &inputshare_protocol::encode(&preferences)?)?;
+        save(
+            &self.path.join("preferences"),
+            &inputshare_protocol::encode(&preferences)?,
+        )?;
         self.preferences = preferences;
         Ok(())
     }
