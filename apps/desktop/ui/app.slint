@@ -1,4 +1,4 @@
-import { Palette, LineEdit, AboutSlint, ListView, ComboBox, CheckBox } from "std-widgets.slint";
+import { Palette, LineEdit, AboutSlint, ListView, ComboBox, CheckBox, ScrollView } from "std-widgets.slint";
 import "../../../assets/fonts/OverpassNerdFontPropo-Regular.otf";
 import "../../../assets/fonts/OverpassNerdFontPropo-SemiBold.otf";
 import "../../../assets/fonts/OverpassNerdFontPropo-Bold.otf";
@@ -21,7 +21,11 @@ global Theme {
 export struct Peripheral {
     id: string, name: string, kind: string, bus: string, host: string, target: string,
     status: string, action: string, forwarded: bool, available: bool,
-    selected: bool, selectable: bool,
+    selected: bool, selectable: bool, checkable: bool, checked: bool, weak-key: bool,
+}
+
+export struct DiscoveryItem {
+    id: string, name: string, source: string, detail: string,
 }
 
 component Label inherits Text {
@@ -43,9 +47,9 @@ component KeyButton inherits Rectangle {
     in property <bool> danger;
     in property <bool> enabled: true;
     callback clicked;
-    height: 35px;
-    min-width: caption.preferred-width + 26px;
-    preferred-width: caption.preferred-width + 26px;
+    height: 34px;
+    min-width: caption.preferred-width + 24px;
+    preferred-width: caption.preferred-width + 24px;
     horizontal-stretch: 0;
     border-radius: 7px;
     border-width: 1px;
@@ -141,20 +145,26 @@ export component App inherits Window {
     default-font-family: "Overpass Nerd Font Propo";
     default-font-size: 14px;
     background: Theme.page;
-    preferred-width: 936px;
-    preferred-height: 668px;
-    min-width: 800px;
-    min-height: 570px;
+    preferred-width: 980px;
+    preferred-height: 740px;
+    min-width: 860px;
+    min-height: 640px;
 
     in property <string> local-name;
     in property <string> custom-name;
     in property <int> appearance;
     private property <bool> settings;
+    private property <bool> show-manual-ip;
     private property <string> edit-name;
     private property <int> edit-appearance;
     callback save-settings(string, int);
+    callback set-scope(bool);
+    callback set-reconnect(bool);
     callback edit-group();
     callback save-group(int) -> bool;
+    callback resume-input(bool, bool, bool);
+    callback copy-text(string);
+    callback dismiss-error();
     in property <string> handoff;
     in property <int> saved-edge;
     in-out property <[Peripheral]> group-rows;
@@ -168,18 +178,44 @@ export component App inherits Window {
         Palette.color-scheme = appearance == 1 ? ColorScheme.light
             : appearance == 2 ? ColorScheme.dark : ColorScheme.unknown;
     }
-    changed phase => { root.settings = false; }
+
     in property <string> peer-name;
+    in property <string> peer-short-id;
     in property <string> local-ip;
     in property <string> phase: "Starting";
+    in property <string> status-label: "Local";
+    in property <string> path-label: "Offline";
     in property <string> my-pin;
+    in property <string> my-pin-raw;
     in property <string> peer-pin;
+    in property <string> paired-pin-raw;
     in property <string> notice;
     in-out property <string> error;
     in property <bool> paired;
+    in property <bool> authenticated;
+    in property <bool> paused;
+    in property <bool> auto-reconnect;
+    in property <bool> internet-scope;
+    in property <bool> provider-available;
+    in property <string> provider-status;
+    in property <string> linked-overlay-label;
+    in property <string> pending-overlay-label;
+    in property <bool> has-pending-overlay;
+    in property <bool> can-start;
+    in property <bool> can-retry;
+    in property <bool> can-resume-input;
+    in property <bool> can-stop;
+    in property <bool> can-switch-to-local;
+    in property <bool> can-unlink;
     in property <bool> receive-only;
-    in property <[Peripheral]> devices;
-    in property <[Peripheral]> all-devices;
+    in property <int> pair-remaining-secs;
+    in-out property <bool> allow-receive;
+    in-out property <bool> remember-login;
+    in-out property <bool> allow-internet-input;
+    in-out property <[Peripheral]> devices;
+    in-out property <[Peripheral]> all-devices;
+    in property <[DiscoveryItem]> pair-candidates;
+    in property <[DiscoveryItem]> tailscale-peers;
     in-out property <bool> show-interfaces;
     private property <[Peripheral]> rows: grouping ? group-rows : show-interfaces ? all-devices : devices;
     private property <int> extras: max(0, all-devices.length - devices.length);
@@ -187,7 +223,9 @@ export component App inherits Window {
     private property <bool> connected: phase == "Connected";
     private property <bool> unlocked: phase == "Unlocked";
     private property <bool> idle: phase == "Idle";
+    private property <bool> pairing: phase == "Pairing";
     private property <bool> verify: phase == "Verify";
+    private property <bool> offline: phase == "Offline";
     callback action(string, string);
     callback about;
 
@@ -202,18 +240,24 @@ export component App inherits Window {
                 spacing: 12px;
                 Image { source: @image-url("../../../assets/inputshare.svg"); width: 34px; height: 34px; y: (parent.height - self.height) / 2; }
                 Label { text: "InputShare"; font-weight: 700; font-size: 21px; horizontal-stretch: 0; }
-                Rectangle { width: 6px; height: 6px; y: (parent.height - self.height) / 2; border-radius: 3px;
-                    background: root.connected ? Theme.green : Theme.muted; }
-                Muted { text: root.idle ? "Local" : root.phase; color: root.connected ? Theme.green : Theme.muted; }
-                if root.idle || root.connected : KeyButton {
-                    y: (parent.height - self.height) / 2; text: root.settings ? "Back" : "Settings";
+                Rectangle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; border-radius: 4px;
+                    background: root.connected ? Theme.green : root.authenticated ? Theme.accent : Theme.muted; }
+                Muted {
+                    text: root.status-label + (root.authenticated && root.path-label != "" ? "  ·  " + root.path-label : "");
+                    color: root.connected ? Theme.green : root.authenticated ? Theme.accent : Theme.muted;
+                }
+                if !root.offline : KeyButton {
+                    y: (parent.height - self.height) / 2;
+                    text: root.settings ? "Back" : "Settings";
                     clicked => {
-                        if (root.connected && !root.settings) {
-                            root.edit-edge = root.saved-edge;
-                            root.edit-group();
+                        if (!root.settings) {
+                            root.edit-name = root.custom-name;
+                            root.edit-appearance = root.appearance;
+                            if (root.connected) {
+                                root.edit-edge = root.saved-edge;
+                                root.edit-group();
+                            }
                         }
-                        root.edit-name = root.custom-name;
-                        root.edit-appearance = root.appearance;
                         root.settings = !root.settings;
                     }
                 }
@@ -221,93 +265,168 @@ export component App inherits Window {
                 KeyButton { y: (parent.height - self.height) / 2;
                     text: root.connected ? "Stop sharing" : "Stop";
                     danger: true;
-                    enabled: !root.idle && root.phase != "Starting";
+                    enabled: root.can-stop;
                     clicked => { root.action("stop", ""); }
                 }
             }
         }
 
         VerticalLayout {
-            padding-left: 26px; padding-right: 26px; padding-top: 16px; padding-bottom: 14px;
+            padding-left: 26px; padding-right: 26px; padding-top: 14px; padding-bottom: 12px;
             spacing: 10px;
-            Rectangle {
-                height: root.verify ? 225px : root.grouping ? 120px : root.connected ? 76px : 131px;
+
+            if root.settings : Rectangle {
                 border-radius: 13px;
                 border-width: 1px; border-color: Theme.line;
                 background: Theme.panel;
-                if root.grouping : VerticalLayout {
-                    padding: 16px;
-                    spacing: 10px;
-                    HorizontalLayout {
-                        spacing: 14px;
-                        VerticalLayout {
-                            alignment: center;
-                            Label { text: "Screen handoff"; font-size: 18px; font-weight: 700; }
-                            Muted { text: "Move the selected devices together."; }
-                        }
-                        ComboBox {
-                            width: 194px; model: root.edges;
-                            current-index <=> root.edit-edge;
-                            accessible-label: "Edge or corner on this screen";
-                        }
-                        KeyButton { text: "Cancel"; clicked => { root.settings = false; } }
-                        KeyButton {
-                            text: "Save"; primary: true;
-                            clicked => { if (root.save-group(root.edit-edge)) { root.settings = false; } }
-                        }
-                    }
-                    Rectangle { height: 1px; background: Theme.line; }
-                    Muted {
-                        text: root.edit-edge == 0 ? "Choose an edge or corner on this screen to turn on switching."
-                            : "Cross the " + root.returns[root.edit-edge] + " on " + root.peer-name + " to come back.";
-                    }
-                }
-                if root.settings && root.idle : VerticalLayout {
+                VerticalLayout {
                     padding: 18px;
-                    spacing: 8px;
+                    spacing: 12px;
+                    if root.grouping : VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 14px;
+                            VerticalLayout {
+                                alignment: center;
+                                Label { text: "Screen handoff"; font-size: 17px; font-weight: 700; }
+                                Muted { text: "Move the selected devices together."; }
+                            }
+                            ComboBox {
+                                width: 194px; model: root.edges;
+                                current-index <=> root.edit-edge;
+                                accessible-label: "Edge or corner on this screen";
+                            }
+                            KeyButton {
+                                text: "Save group"; primary: true;
+                                clicked => { if (root.save-group(root.edit-edge)) { root.settings = false; } }
+                            }
+                        }
+                        Muted {
+                            text: root.edit-edge == 0 ? "Choose an edge or corner on this screen to turn on switching."
+                                : "Cross the " + root.returns[root.edit-edge] + " on " + root.peer-name + " to come back.";
+                        }
+                        Rectangle { height: 1px; background: Theme.line; }
+                    }
+
                     HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
-                            spacing: 6px;
+                            spacing: 4px;
                             Muted { text: "Computer name"; }
-                            LineEdit { text <=> root.edit-name; placeholder-text: "Use system name"; }
+                            LineEdit { text <=> root.edit-name; placeholder-text: "Use system name"; enabled: !root.authenticated && !root.pairing; }
                         }
                         VerticalLayout {
-                            width: 186px; spacing: 6px;
+                            width: 170px; spacing: 4px;
                             Muted { text: "Appearance"; }
-                            ComboBox { model: ["System", "Light", "Dark"]; current-index <=> root.edit-appearance; }
+                            ComboBox { model: ["System", "Light", "Dark"]; current-index <=> root.edit-appearance; enabled: !root.authenticated && !root.pairing; }
+                        }
+                        KeyButton {
+                            y: 22px;
+                            text: "Save name";
+                            enabled: !root.authenticated && !root.pairing;
+                            clicked => { root.save-settings(root.edit-name, root.edit-appearance); }
                         }
                     }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Muted { text: "Your paired computer sees this name."; }
-                        Muted { text: "Connect to set up screen handoff."; }
-                        KeyButton { text: "Cancel"; clicked => { root.settings = false; } }
-                        KeyButton {
-                            text: "Save"; primary: true;
-                            clicked => { root.save-settings(root.edit-name, root.edit-appearance); root.settings = false; }
+
+                    Rectangle { height: 1px; background: Theme.line; }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Label { text: "Connection scope"; font-weight: 700; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            KeyButton {
+                                text: root.internet-scope ? "Same network only" : "✓ Same network only";
+                                primary: !root.internet-scope;
+                                clicked => { root.set-scope(false); }
+                            }
+                            KeyButton {
+                                text: root.internet-scope ? "✓ Same network + Internet" : "Same network + Internet";
+                                primary: root.internet-scope;
+                                clicked => { root.set-scope(true); }
+                            }
                         }
+                        Muted {
+                            text: root.internet-scope
+                                ? "Prefers local network and allows private Tailscale fallback. Both computers need Tailscale installed, signed in, and mutually reachable under tailnet policy. (" + root.provider-status + ")"
+                                : "Default. Connects only over your direct local network with no WAN, DNS server, account, or Tailscale.";
+                            wrap: word-wrap;
+                        }
+                        if root.internet-scope && root.linked-overlay-label != "" : HorizontalLayout {
+                            spacing: 10px;
+                            Muted { text: "Linked Tailscale peer: " + root.linked-overlay-label; }
+                            if root.can-unlink : KeyButton { text: "Unlink"; danger: true; clicked => { root.action("unlink", ""); } }
+                        }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.line; }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        CheckBox {
+                            text: "Reconnect automatically after sleep or network changes";
+                            checked: root.auto-reconnect;
+                            toggled => { root.set-reconnect(self.checked); }
+                        }
+                        KeyButton { text: "Done"; primary: true; clicked => { root.settings = false; } }
+                    }
+                    Muted {
+                        text: "Both computers must have InputShare running. Closing this window to the tray keeps the background agent active.";
                     }
                 }
-                if !root.settings : VerticalLayout {
-                    padding-left: 20px; padding-right: 20px;
+            }
+
+            if !root.settings : Rectangle {
+                border-radius: 13px;
+                border-width: 1px; border-color: Theme.line;
+                background: Theme.panel;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
                     HorizontalLayout {
-                        height: 74px;
-                        spacing: 20px;
-                        Computer { name: root.local-name; caption: "This computer" + (root.local-ip == "" ? "" : "   ·   " + root.local-ip); live: true; }
+                        spacing: 18px;
+                        Computer {
+                            name: root.local-name;
+                            caption: "This computer" + (root.local-ip == "" ? "" : "  ·  " + root.local-ip);
+                            live: true;
+                        }
                         Image {
                             source: root.connected ? @image-url("../../../assets/icons/shield-check.svg") : @image-url("../../../assets/icons/arrow-right-left.svg");
-                            colorize: root.connected ? Theme.green : Theme.muted;
+                            colorize: root.connected ? Theme.green : root.authenticated ? Theme.accent : Theme.muted;
                             height: 23px; width: 23px; y: (parent.height - self.height) / 2;
                         }
                         Computer {
-                            name: root.peer-name; live: root.connected;
-                            caption: root.connected ? "Encrypted connection" : "Other computer";
+                            name: root.peer-name;
+                            live: root.authenticated || root.connected;
+                            caption: root.connected ? "Sharing  ·  " + root.path-label
+                                : root.authenticated ? "Connected · Input paused  ·  " + root.path-label
+                                : root.paired ? "Paired (" + root.peer-short-id + ")"
+                                : "Not paired";
+                        }
+                        if root.my-pin-raw != "" : KeyButton {
+                            y: (parent.height - self.height) / 2;
+                            text: "Copy my ID";
+                            clicked => { root.copy-text(root.my-pin-raw); }
+                        }
+                        if root.paired && root.paired-pin-raw != "" : KeyButton {
+                            y: (parent.height - self.height) / 2;
+                            text: "Copy peer ID";
+                            clicked => { root.copy-text(root.paired-pin-raw); }
                         }
                     }
-                    if !root.connected : Rectangle { height: 1px; background: Theme.line; }
+
+                    Rectangle { height: 1px; background: Theme.line; }
+
+                    if root.has-pending-overlay : HorizontalLayout {
+                        spacing: 10px;
+                        Label { text: "Link this internet device: " + root.pending-overlay-label; font-weight: 600; }
+                        KeyButton { text: "Approve link"; primary: true; clicked => { root.action("link-yes", ""); } }
+                        KeyButton { text: "Decline"; clicked => { root.action("link-no", ""); } }
+                    }
+
                     if root.verify : VerticalLayout {
-                        padding-top: 10px; padding-bottom: 12px; spacing: 6px;
+                        spacing: 6px;
                         HorizontalLayout {
                             Muted { text: "This computer"; width: 128px; }
                             Text { text: root.my-pin; font-family: "OverpassM Nerd Font Mono"; font-size: 13px; color: Theme.ink; }
@@ -317,47 +436,142 @@ export component App inherits Window {
                             Text { text: root.peer-pin; font-family: "OverpassM Nerd Font Mono"; font-size: 13px; color: Theme.ink; }
                         }
                         HorizontalLayout {
-                            Muted { text: "Check that both fingerprints match the other screen."; }
-                            KeyButton { y: (parent.height - self.height) / 2; text: "Trust this computer"; primary: true; clicked => { root.action("trust", ""); } }
+                            spacing: 10px;
+                            Muted { text: "Compare both full fingerprints on both screens before trusting."; }
+                            KeyButton { text: "Cancel"; clicked => { root.action("cancel-pair", ""); } }
+                            KeyButton { text: "Trust this computer"; primary: true; clicked => { root.action("trust", ""); } }
                         }
                     }
-                    if (!root.connected && !root.verify) : HorizontalLayout {
-                        height: 54px;
-                        spacing: 10px;
-                        if (root.idle && root.paired) : Muted { text: "Input access is off."; }
-                        if (root.idle && root.paired) : KeyButton { y: (parent.height - self.height) / 2;
-                            text: "Forget peer"; clicked => { root.action("forget", ""); }
+
+                    if !root.paired && !root.verify : VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            if !root.pairing : KeyButton {
+                                text: "Make discoverable";
+                                primary: true;
+                                clicked => { root.action("discover-wait", ""); }
+                            }
+                            if !root.pairing : KeyButton {
+                                text: "Find nearby computers";
+                                clicked => { root.action("discover-browse", ""); }
+                            }
+                            if root.pairing : Muted {
+                                text: root.notice + (root.pair-remaining-secs > 0 ? " (" + root.pair-remaining-secs + "s)" : "");
+                            }
+                            if root.pairing : KeyButton {
+                                text: "Cancel";
+                                clicked => { root.action("cancel-pair", ""); }
+                            }
+                            KeyButton {
+                                text: root.show-manual-ip ? "Hide manual IP" : "Manual IP…";
+                                clicked => { root.show-manual-ip = !root.show-manual-ip; }
+                            }
                         }
-                        if (root.idle && root.paired) : KeyButton { y: (parent.height - self.height) / 2;
-                            text: root.receive-only ? "Enable receiving" : "Unlock input";
-                            primary: true; clicked => { root.action("unlock", ""); }
+
+                        if root.pair-candidates.length > 0 : VerticalLayout {
+                            spacing: 4px;
+                            Muted { text: "Nearby unverified computers (select one to verify fingerprints):"; }
+                            for cand in root.pair-candidates : HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: cand.name + "  (" + cand.source + " · " + cand.detail + ")"; }
+                                KeyButton { text: "Pair"; primary: true; clicked => { root.action("pair-select", cand.id); } }
+                            }
                         }
-                        if ((root.idle && !root.paired) || root.unlocked) : KeyButton { y: (parent.height - self.height) / 2;
-                            text: root.unlocked ? "Listen for peer" : "Wait for pairing";
-                            clicked => { root.action(root.unlocked ? "listen" : "wait", ""); }
+
+                        if root.internet-scope && root.provider-available && root.tailscale-peers.length > 0 : VerticalLayout {
+                            spacing: 4px;
+                            Muted { text: "Pair over Tailscale (select your other computer):"; }
+                            for ts in root.tailscale-peers : HorizontalLayout {
+                                spacing: 10px;
+                                Label { text: ts.name + "  (" + ts.detail + ")"; }
+                                KeyButton { text: "Wait"; clicked => { root.action("ts-wait", ts.id); } }
+                                KeyButton { text: "Connect"; primary: true; clicked => { root.action("ts-dial", ts.id); } }
+                            }
                         }
-                        if ((root.idle && !root.paired) || root.unlocked) : Muted {
-                            text: "or"; width: 24px; horizontal-alignment: center;
+
+                        if root.show-manual-ip : HorizontalLayout {
+                            spacing: 8px;
+                            KeyButton { text: "Wait for pairing"; clicked => { root.action("wait", ""); } }
+                            LineEdit {
+                                text <=> root.address;
+                                placeholder-text: "Other computer's IP address";
+                                accepted => { root.action("pair", root.address); }
+                            }
+                            KeyButton { text: "Pair IP"; clicked => { root.action("pair", root.address); } }
                         }
-                        if ((root.idle && !root.paired) || root.unlocked) : LineEdit {
-                            text <=> root.address; placeholder-text: "Other computer’s IP address";
-                            height: 35px; y: (parent.height - self.height) / 2;
-                            accepted => { root.action(root.unlocked ? "connect" : "pair", root.address); }
+                    }
+
+                    if root.paired && !root.verify : VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            if root.can-start : KeyButton {
+                                text: root.paused ? "Start" : "Connect";
+                                primary: true;
+                                clicked => { root.action("start", ""); }
+                            }
+                            if root.can-retry : KeyButton {
+                                text: "Retry now";
+                                clicked => { root.action("retry", ""); }
+                            }
+                            if root.can-resume-input : KeyButton {
+                                text: "Resume input";
+                                primary: true;
+                                clicked => { root.resume-input(root.allow-receive, root.remember-login, root.allow-internet-input); }
+                            }
+                            if !root.authenticated && !root.connected && !root.can-start : KeyButton {
+                                text: "Approve & start";
+                                primary: true;
+                                clicked => { root.resume-input(root.allow-receive, root.remember-login, root.allow-internet-input); }
+                            }
+                            if root.can-switch-to-local : KeyButton {
+                                text: "Switch to local";
+                                clicked => { root.action("switch-local", ""); }
+                            }
+                            if !root.connected : KeyButton {
+                                text: "Forget peer";
+                                danger: true;
+                                clicked => { root.action("forget", ""); }
+                            }
+                            if root.unlocked : KeyButton {
+                                text: "Listen";
+                                clicked => { root.action("listen", ""); }
+                            }
+                            if root.unlocked : KeyButton {
+                                text: "Connect IP";
+                                clicked => { root.action("connect", root.address); }
+                            }
                         }
-                        if ((root.idle && !root.paired) || root.unlocked) : KeyButton { y: (parent.height - self.height) / 2;
-                            text: root.unlocked ? "Connect" : "Pair computers";
-                            primary: true;
-                            clicked => { root.action(root.unlocked ? "connect" : "pair", root.address); }
+                        if !root.connected : VerticalLayout {
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 14px;
+                                CheckBox {
+                                    text: "Allow input from this computer (receive control)";
+                                    checked <=> root.allow-receive;
+                                }
+                                if root.auto-reconnect : CheckBox {
+                                    text: "Resume these devices after sleep for this login";
+                                    checked <=> root.remember-login;
+                                }
+                            }
+                            if root.internet-scope : CheckBox {
+                                text: "Allow automatic input over Internet via Tailscale";
+                                checked <=> root.allow-internet-input;
+                            }
+                            Muted {
+                                text: "Connecting to a peer authenticates its identity. Controlling your desktop requires your separate local approval above.";
+                            }
                         }
-                        if (!root.idle && !root.unlocked) : Muted { text: root.notice; }
                     }
                 }
             }
 
             HorizontalLayout {
-                height: 38px;
+                height: 34px;
                 spacing: 10px;
-                Label { text: root.grouping ? "Handoff group" : "Peripherals"; font-size: 18px; font-weight: 700; horizontal-stretch: 0; }
+                Label { text: root.grouping ? "Handoff group" : "Peripherals"; font-size: 17px; font-weight: 700; horizontal-stretch: 0; }
                 Muted { text: root.grouping ? "Include at least one shared mouse or trackpad." : root.devices.length + (root.devices.length == 1 ? " device" : " devices"); }
                 if root.connected && !root.grouping : Muted {
                     text: root.saved-edge > 0 ? "Screen handoff   ·   " + root.edges[root.saved-edge] : "Set up screen handoff in Settings";
@@ -371,22 +585,23 @@ export component App inherits Window {
             }
             Rectangle {
                 background: Theme.panel; border-radius: 12px; border-color: Theme.line; border-width: 1px;
+                vertical-stretch: 1;
                 VerticalLayout {
                     padding: 1px;
                     HorizontalLayout {
-                        height: 36px;
+                        height: 34px;
                         padding-left: 18px; padding-right: 22px; spacing: 10px;
                         Muted { text: "Device"; }
-                        Muted { text: "Connected to"; width: 125px; }
-                        Muted { text: "Target"; width: 125px; }
-                        Muted { text: "State"; width: 94px; }
+                        Muted { text: "Connected to"; width: 120px; }
+                        Muted { text: "Target"; width: 120px; }
+                        Muted { text: "State"; width: 92px; }
                         Muted { text: root.grouping ? "In group" : ""; width: 132px; }
                     }
                     Rectangle { height: 1px; background: Theme.line; }
                     if root.rows.length == 0 : Muted { text: root.grouping ? "Share a mouse or trackpad first, then reopen Settings." : root.phase == "Starting" ? "Finding devices…" : "No peripherals available"; horizontal-alignment: center; }
                     if root.rows.length > 0 : ListView {
                         for item in root.rows : Rectangle {
-                            height: 62px;
+                            height: 60px;
                             Rectangle { height: 1px; background: Theme.line; y: parent.height - 1px; }
                             HorizontalLayout {
                                 padding-left: 18px; padding-right: 22px; spacing: 10px;
@@ -397,18 +612,19 @@ export component App inherits Window {
                                       : @image-url("../../../assets/icons/touchpad.svg");
                                 }
                                 VerticalLayout {
-                                    alignment: center; spacing: 4px;
+                                    alignment: center; spacing: 3px;
                                     HorizontalLayout {
                                         spacing: 8px;
                                         height: 20px;
                                         Label { text: item.kind; font-weight: 600; horizontal-stretch: 0; }
-                                        Muted { text: item.id; font-family: "OverpassM Nerd Font Mono"; font-size: 11px; }
+                                        Muted { text: item.id; font-family: "OverpassM Nerd Font Mono"; font-size: 11px; horizontal-stretch: 0; }
+                                        if item.weak-key : Muted { text: "·  manual only"; font-size: 11px; }
                                     }
                                     Muted { text: item.bus + "  ·  " + item.name; height: 18px; }
                                 }
-                                Label { text: item.host; width: 125px; }
-                                Label { text: item.target; color: item.forwarded ? Theme.accent : Theme.ink; width: 125px; }
-                                Muted { text: item.status; color: item.forwarded ? Theme.green : Theme.muted; width: 94px; }
+                                Label { text: item.host; width: 120px; }
+                                Label { text: item.target; color: item.forwarded ? Theme.accent : Theme.ink; width: 120px; }
+                                Muted { text: item.status; color: item.forwarded ? Theme.green : Theme.muted; width: 92px; }
                                 Rectangle {
                                     width: 132px;
                                     if root.grouping : CheckBox {
@@ -418,9 +634,15 @@ export component App inherits Window {
                                         text: item.selectable ? "Include" : "Unavailable";
                                         toggled => { item.selected = self.checked; }
                                     }
-                                    if !root.grouping && item.action != "" : KeyButton { y: (parent.height - self.height) / 2;
+                                    if !root.grouping && item.checkable : CheckBox {
+                                        y: (parent.height - self.height) / 2;
+                                        checked: item.checked;
+                                        text: "Share";
+                                        toggled => { item.checked = self.checked; }
+                                    }
+                                    if !root.grouping && !item.checkable && item.action != "" : KeyButton { y: (parent.height - self.height) / 2;
                                         width: 132px; text: item.action; enabled: item.available;
-                                        clicked => { root.action("device",item.id); }
+                                        clicked => { root.action("device", item.id); }
                                     }
                                 }
                             }
@@ -428,25 +650,28 @@ export component App inherits Window {
                     }
                 }
             }
-            Label {
-                height: 22px;
-                font-size: 13px;
-                color: root.error != "" ? Theme.danger : Theme.muted;
-                text: root.error != "" ? root.error
-                    : root.grouping ? "Only shared devices are listed. Saving applies to both screens."
-                    : root.unlocked ? "Listening or connecting allows the paired computer to send input here."
-                    : root.verify ? "Stop if either fingerprint differs."
-                    : root.show-interfaces && root.idle ? "Extra interfaces can belong to an idle wireless receiver or an internal controller."
-                    : root.idle && root.notice != "" ? root.notice
-                    : root.connected && root.notice != "" ? root.notice
-                    : root.connected && root.handoff != "" ? root.handoff
-                    : root.connected ? "Choose a target for each shared device."
-                    : "Input stays on this computer until you choose a target.";
+            HorizontalLayout {
+                height: 24px;
+                spacing: 10px;
+                Label {
+                    font-size: 13px;
+                    color: root.error != "" ? Theme.danger : Theme.muted;
+                    text: root.error != "" ? root.error
+                        : root.notice != "" ? root.notice
+                        : root.connected && root.handoff != "" ? root.handoff
+                        : root.connected ? "Choose a target for each shared device."
+                        : "Input stays on this computer until approved.";
+                }
+                if root.error != "" : KeyButton {
+                    height: 24px;
+                    text: "Dismiss";
+                    clicked => { root.dismiss-error(); }
+                }
             }
         }
 
         Rectangle {
-            height: 50px;
+            height: 48px;
             background: Theme.panel;
             Rectangle { height: 1px; background: Theme.line; y: 0; }
             HorizontalLayout {

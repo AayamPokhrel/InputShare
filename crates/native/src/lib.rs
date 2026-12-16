@@ -10,7 +10,7 @@ mod output;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use ffi::{Hotkey, Monitor, Node, Session};
+pub use ffi::{Hotkey, Monitor, Node, Session, login_session_id, login_session_ready};
 #[cfg(target_os = "linux")]
 pub use mapping::Capture;
 #[cfg(target_os = "linux")]

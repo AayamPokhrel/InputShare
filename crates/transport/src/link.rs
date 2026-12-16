@@ -44,7 +44,7 @@ impl Budget {
 
 pub struct Link {
     connection: Connection,
-    _endpoint: Endpoint,
+    _endpoint: Option<Endpoint>,
     tasks: JoinSet<Result<()>>,
     control_out: mpsc::Sender<Control>,
     input_out: mpsc::Sender<(Instant, Report)>,
@@ -55,7 +55,7 @@ pub struct Link {
 
 impl Link {
     pub(super) fn new(
-        endpoint: Endpoint,
+        endpoint: Option<Endpoint>,
         connection: Connection,
         tx: SendStream,
         rx: RecvStream,
@@ -78,6 +78,14 @@ impl Link {
             input_in,
             budget: Budget::new(),
         }
+    }
+
+    pub fn remote_address(&self) -> std::net::SocketAddr {
+        self.connection.remote_address()
+    }
+
+    pub fn local_ip(&self) -> Option<std::net::IpAddr> {
+        self.connection.local_ip()
     }
 
     pub fn send(&self, msg: Message) -> Result<()> {

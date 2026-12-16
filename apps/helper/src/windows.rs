@@ -12,9 +12,25 @@ enum HelperMsg {
     Capture(Route, io::Result<Vec<Input>>),
 }
 
+fn open_windows_session() -> Result<Session> {
+    Session::open(0).map_err(|e| {
+        let cause = match e.raw_os_error() {
+            Some(170) => HelperStopCause::ReleasePending,
+            Some(1349 | 50) => HelperStopCause::PermissionDenied,
+            Some(1409) => HelperStopCause::Fault,
+            _ => HelperStopCause::DesktopUnavailable,
+        };
+        StopReason::new(
+            cause,
+            format!("An active unlocked desktop is required: {e}"),
+        )
+        .into()
+    })
+}
+
 pub(super) fn start() -> Result<()> {
     let session = if std::env::args_os().nth(1).as_deref() == Some("--session".as_ref()) {
-        Some(Session::open(0).context("An active unlocked desktop is required")?)
+        Some(open_windows_session()?)
     } else {
         None
     };
@@ -42,7 +58,7 @@ pub(super) fn start() -> Result<()> {
     let mut routes = Routes::default();
     let mut lease: Option<Lease> = None;
     let arm_limit = now() + 180_000;
-    send(Event::Inventory(devices.refresh(session.as_ref())?))?;
+    send_inventory(devices.refresh(session.as_ref())?)?;
 
     loop {
         let result = run_step(
@@ -58,14 +74,34 @@ pub(super) fn start() -> Result<()> {
         );
         match result {
             Ok(true) => continue,
-            Ok(false) => return routes.release_all(),
+            Ok(false) => {
+                return routes.release_all().map_err(|e| {
+                    StopOutcome {
+                        cause: HelperStopCause::Fault,
+                        released: false,
+                        detail: format!("Could not confirm input release: {e:#}"),
+                    }
+                    .into()
+                });
+            }
             Err(err) => {
-                if let Err(release_err) = routes.release_all() {
-                    return Err(anyhow::anyhow!(
-                        "{err:#}. Could not confirm input release: {release_err:#}"
-                    ));
-                }
-                return Err(err);
+                let (cause, detail) = classify_error(&err);
+                return match routes.release_all() {
+                    Ok(()) => Err(StopOutcome {
+                        cause,
+                        released: true,
+                        detail,
+                    }
+                    .into()),
+                    Err(release_err) => Err(StopOutcome {
+                        cause,
+                        released: false,
+                        detail: format!(
+                            "{detail}. Could not confirm input release: {release_err:#}"
+                        ),
+                    }
+                    .into()),
+                };
             }
         }
     }
@@ -88,11 +124,20 @@ fn run_step(
     }
     let time = now();
     if let Some(session) = session {
-        session
-            .check()
-            .context("Desktop locked, suspended or inactive")?;
+        session.check().map_err(|e| {
+            let cause = match e.raw_os_error() {
+                Some(1223) => HelperStopCause::EmergencyStop, // ERROR_CANCELLED
+                Some(1460) => HelperStopCause::PeerTimeout,   // ERROR_TIMEOUT
+                Some(1067) => HelperStopCause::Fault,         // ERROR_PROCESS_ABORTED
+                _ => HelperStopCause::DesktopUnavailable,
+            };
+            StopReason::new(cause, "Desktop locked, suspended or inactive")
+        })?;
         if let Some(active) = lease.as_mut() {
-            if let Some(stamp) = active.tick(time)? {
+            if let Some(stamp) = active
+                .tick(time)
+                .map_err(|e| StopReason::new(HelperStopCause::PeerTimeout, e.to_string()))?
+            {
                 send(Event::Pulse(stamp))?;
             }
             routes.ready(time)?;
@@ -101,7 +146,7 @@ fn run_step(
         }
     }
     if monitor.changed()? {
-        send(Event::Inventory(devices.refresh(session)?))?;
+        send_inventory(devices.refresh(session)?)?;
     }
     let mut wait = if session.is_some() { 30 } else { PERIOD };
     if let Some(keyboard) = routes.outputs.get_mut(&true)
@@ -126,7 +171,15 @@ fn run_step(
                 if !active {
                     continue;
                 }
-                send(Event::Report(route, result?))?;
+                let batch = result.map_err(|e| {
+                    let cause = match e.kind() {
+                        io::ErrorKind::Interrupted => HelperStopCause::EmergencyStop,
+                        io::ErrorKind::TimedOut => HelperStopCause::PeerTimeout,
+                        _ => HelperStopCause::DeviceRemoved,
+                    };
+                    StopReason::new(cause, format!("{e:#}"))
+                })?;
+                send(Event::Report(route, batch))?;
             }
             HelperMsg::Action(next) => {
                 let action = match next {
@@ -147,7 +200,9 @@ fn run_step(
                     }
                     Action::Renew(stamp) => {
                         let active = lease.as_mut().context("Not armed")?;
-                        active.renew(stamp)?;
+                        active.renew(stamp).map_err(|e| {
+                            StopReason::new(HelperStopCause::PeerTimeout, e.to_string())
+                        })?;
                         let failsafe = active.failsafe();
                         session.watchdog(failsafe)?;
                         let remaining = failsafe.saturating_sub(now()).clamp(200, 3500) as u32;
@@ -156,7 +211,11 @@ fn run_step(
                         }
                     }
                     Action::Prepare(..) if !session.can_receive() => {
-                        bail!("Receiving requires the ordinary unlocked desktop")
+                        return Err(StopReason::new(
+                            HelperStopCause::PermissionDenied,
+                            "Receiving requires the ordinary unlocked desktop",
+                        )
+                        .into());
                     }
                     Action::WarmOutputs { .. } => {}
                     _ if lease.is_some() => {

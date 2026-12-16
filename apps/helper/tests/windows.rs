@@ -31,7 +31,7 @@ async fn helper(session: bool) -> (Child, ChildStdin, ChildStdout) {
                 assert!(devices.iter().all(|d| d.access != Access::Available));
             }
         }
-        Event::Stopped(reason) => panic!("helper startup failed: {reason}"),
+        Event::Stopped { detail, .. } => panic!("helper startup failed: {detail}"),
         _ => panic!("helper did not return an inventory"),
     }
     (child, stdin, stdout)
@@ -76,8 +76,8 @@ async fn read_only_helper_rejects_input_access() {
             .unwrap()
         {
             Event::Inventory(_) => continue,
-            Event::Stopped(reason) => {
-                assert!(reason.contains("Read-only inventory"));
+            Event::Stopped { detail, .. } => {
+                assert!(detail.contains("Read-only inventory"));
                 break;
             }
             _ => panic!("read-only helper accepted input access"),
@@ -102,7 +102,7 @@ async fn arm(stdin: &mut ChildStdin, stdout: &mut ChildStdout) {
         {
             Event::Inventory(_) => continue,
             Event::Armed => return,
-            Event::Stopped(reason) => panic!("helper could not arm: {reason}"),
+            Event::Stopped { detail, .. } => panic!("helper could not arm: {detail}"),
             _ => panic!("unexpected event before arming"),
         }
     }

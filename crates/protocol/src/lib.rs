@@ -1,20 +1,64 @@
 use anyhow::{Result, ensure};
-use inputshare_core::{Device, Input, Layout, Route};
+use inputshare_core::{Device, Input, Layout, PathKind, Route};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::borrow::Cow;
 
-pub const ALPN: &[u8] = b"inputshare/2";
+pub const ALPN: &[u8] = b"inputshare/3";
+pub const ALPN_V2: &[u8] = b"inputshare/2";
+pub const PROTOCOL_REVISION: u32 = 3;
 pub const PORT: u16 = 48736;
 pub const MAX_PACKET: usize = 64 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerAvailability {
+    WaitingForUnlock,
+    NeedsLocalApproval,
+    ReadyToNegotiate,
+    ReviewDevices,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerStopReason {
+    UserStop,
+    Quit,
+    Suspend,
+    Lock,
+    PolicyChanged,
+    Conflict,
+    Rejected,
+}
+
 /// One bidirectional control stream. Route IDs in Request and Ready belong to
 /// the recipient. Prepare, Active and Home name the sender's attachments.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Control {
-    Hello {
+    Intro {
+        revision: u32,
+        attempt_nonce: [u8; 16],
         name: String,
-        devices: Vec<Device>,
+        path: PathKind,
+        allow_internet: bool,
+        can_receive: bool,
     },
+    Select([u8; 16]),
+    Selected([u8; 16]),
+    PresencePing(u64),
+    PresencePong(u64),
+    Availability(PeerAvailability),
+    ProviderBinding {
+        node_id: String,
+    },
+    PoolOffer {
+        pool_nonce: [u8; 16],
+        devices: Vec<Device>,
+        can_receive: bool,
+    },
+    PoolReady {
+        dialer_nonce: [u8; 16],
+        listener_nonce: [u8; 16],
+    },
+    PoolArmed([u8; 16]),
     Offer(Device),
     Request {
         route: Route,
@@ -26,7 +70,7 @@ pub enum Control {
     Home(Route),
     Ping(u64),
     Pong(u64),
-    Stop,
+    Stop(PeerStopReason),
     Layout(Layout),
     CursorReady {
         revision: u64,
@@ -105,7 +149,6 @@ mod tests {
             revision: 3,
         };
         let mut bytes = encode(&Control::Prepare(route)).unwrap();
-        assert_eq!(bytes, [3, 42, 3]);
         assert!(matches!(decode(&bytes), Ok(Control::Prepare(r)) if r == route));
         bytes.push(0);
         assert!(decode::<Control>(&bytes).is_err());

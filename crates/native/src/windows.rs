@@ -69,6 +69,23 @@ impl Node {
     pub fn attachment(&self) -> &[u8] {
         bytes(&self.interface.instance_id)
     }
+    pub fn strong_key(&self) -> bool {
+        let id = self.attachment();
+        if id.is_empty() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(id);
+        match self.bus() {
+            Bus::Internal | Bus::Bluetooth => true,
+            Bus::Usb => {
+                // Windows port-derived USB instance IDs include '&' in the final
+                // instance segment (e.g. 6&1234abcd&0&2); hardware serials do not.
+                let tail = text.rsplit('\\').next().unwrap_or("");
+                !tail.is_empty() && !tail.contains('&')
+            }
+            Bus::Unknown => false,
+        }
+    }
     pub fn token(&self) -> &[u8] {
         bytes(&self.interface.token)
     }

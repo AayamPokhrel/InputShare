@@ -91,12 +91,16 @@ impl Agent {
         if layout.revision > revision
             || (layout.revision == revision && peer > self.store.identity.cert.as_slice())
         {
+            let mirrored = layout.mirror();
+            if mirrored == self.handoff.layout {
+                return Ok(());
+            }
             ensure!(
                 !self.handoff.busy(),
                 "Handoff settings changed during a switch"
             );
             self.handoff = Handoff {
-                layout: layout.mirror(),
+                layout: mirrored,
                 ..Default::default()
             };
             self.notice.clear();

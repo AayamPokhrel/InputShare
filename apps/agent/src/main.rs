@@ -2,7 +2,9 @@
 
 mod coordinator;
 mod cursor;
+mod discovery;
 mod identity;
+mod platform;
 mod pool;
 mod worker;
 
@@ -117,7 +119,7 @@ async fn main() -> Result<()> {
                 idle = Instant::now();
                 let quit = matches!(cmd, Command::Quit);
                 let outcome = agent.command(cmd).await;
-                let response = outcome.map(|()|agent.snapshot()).map_err(|e|format!("{e:#}"));
+                let response = outcome.map(|()| agent.snapshot()).map_err(|e| format!("{e:#}"));
                 let _ = reply.send(response);
                 if quit {
                     let _ = timeout(Duration::from_secs(3), finished).await;
@@ -126,9 +128,16 @@ async fn main() -> Result<()> {
                 Ok(true)
             }
             _ = timer.tick() => {
-                if publish.receiver_count() > 1 || !agent.idle() { idle = Instant::now(); }
-                if !stay && idle.elapsed() > Duration::from_secs(60) { break Ok(()); }
-                agent.check().map(|()| false)
+                if publish.receiver_count() > 1
+                    || !agent.idle()
+                    || agent.has_active_reconnect_intent()
+                {
+                    idle = Instant::now();
+                }
+                if !stay && idle.elapsed() > Duration::from_secs(60) {
+                    break Ok(());
+                }
+                agent.tick().await
             }
             event = agent.next() => event,
         };
@@ -139,9 +148,7 @@ async fn main() -> Result<()> {
                 if publish.borrow().state == State::Starting {
                     break Err(e.context("Cannot start input helper"));
                 }
-                if let Err(error) = agent.reset(format!("{e:#}")).await {
-                    break Err(error);
-                }
+                break Err(e);
             }
         }
         agent.update_cursor();

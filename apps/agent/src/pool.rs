@@ -2,7 +2,6 @@ use anyhow::{Context, Result, ensure};
 use inputshare_core::{
     Access, Device, DeviceId, MAX_DEVICES, Route, Row, Side, Stage, display_name,
 };
-use inputshare_protocol::Control;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -33,18 +32,6 @@ impl Pool {
         self.rows
             .sort_by_key(|r| (r.host == Side::Peer, r.device.id));
         Ok(())
-    }
-
-    pub fn hello(&self, name: String) -> Control {
-        Control::Hello {
-            name,
-            devices: self
-                .rows
-                .iter()
-                .filter(|r| r.host == Side::Local && r.stage == Stage::Home)
-                .map(|r| r.device.clone())
-                .collect(),
-        }
     }
 
     pub fn offer(&mut self, mut device: Device) -> Result<()> {
@@ -94,5 +81,14 @@ impl Pool {
             self.transition = None;
         }
         Ok(())
+    }
+
+    pub fn clear_session(&mut self) {
+        self.transition = None;
+        self.rows.retain(|r| r.host == Side::Local);
+        for row in &mut self.rows {
+            row.stage = Stage::Private;
+            row.revision = 0;
+        }
     }
 }

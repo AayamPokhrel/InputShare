@@ -8,15 +8,66 @@ mod windows;
 
 use anyhow::{Context, Result, bail, ensure};
 use devices::Devices;
-use inputshare_core::{Access, DeviceId, DeviceKind, MAX_DEVICES, Route};
-use inputshare_ipc::{Action, Event, read_sync, write_sync};
+use inputshare_core::{Access, Device, DeviceId, DeviceKind, MAX_DEVICES, Route};
+use inputshare_ipc::{Action, Event, HelperStopCause, read_sync, write_sync};
 use inputshare_native::{Capture, Monitor, Output, Session};
 use recovery::{Lease, PERIOD, now};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io;
+
+#[derive(Debug)]
+pub(crate) struct StopReason {
+    pub cause: HelperStopCause,
+    pub detail: String,
+}
+
+impl StopReason {
+    pub fn new(cause: HelperStopCause, detail: impl Into<String>) -> Self {
+        Self {
+            cause,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for StopReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for StopReason {}
+
+#[derive(Debug)]
+pub(crate) struct StopOutcome {
+    pub cause: HelperStopCause,
+    pub released: bool,
+    pub detail: String,
+}
+
+impl fmt::Display for StopOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for StopOutcome {}
+
+pub(crate) fn classify_error(err: &anyhow::Error) -> (HelperStopCause, String) {
+    if let Some(reason) = err.downcast_ref::<StopReason>() {
+        return (reason.cause, format!("{err:#}"));
+    }
+    (HelperStopCause::Fault, format!("{err:#}"))
+}
 
 fn send(event: Event) -> io::Result<()> {
     write_sync(&mut io::stdout().lock(), &event)
+}
+
+fn send_inventory(devices: (Vec<Device>, Vec<(DeviceId, bool)>)) -> io::Result<()> {
+    send(Event::KeyQuality(devices.1))?;
+    send(Event::Inventory(devices.0))
 }
 
 struct Receiver {
@@ -81,7 +132,9 @@ impl Routes {
                         !self.captures.contains_key(&route.id) && !pending.contains_key(&route.id),
                         "Already captured"
                     );
-                    let node = devices.nodes.get(&route.id).context("Device removed")?;
+                    let node = devices.nodes.get(&route.id).ok_or_else(|| {
+                        StopReason::new(HelperStopCause::DeviceRemoved, "Device removed")
+                    })?;
                     ensure!(node.access() == Access::Available, "Device unavailable");
                     match Capture::open(node) {
                         Ok(c) => {
@@ -92,7 +145,12 @@ impl Routes {
                             send(Event::GroupBusy(node.kind()))?;
                             return Ok(());
                         }
-                        Err(e) => return Err(e).context("Could not capture group"),
+                        Err(e) => {
+                            return Err(anyhow::Error::new(e)).context(StopReason::new(
+                                HelperStopCause::DeviceRemoved,
+                                "Could not capture group",
+                            ));
+                        }
                     }
                 }
                 self.captures.append(&mut pending);
@@ -102,7 +160,9 @@ impl Routes {
             }
             Action::Grab(route) => {
                 ensure!(!self.captures.contains_key(&route.id), "Already captured");
-                let node = devices.nodes.get(&route.id).context("Device removed")?;
+                let node = devices.nodes.get(&route.id).ok_or_else(|| {
+                    StopReason::new(HelperStopCause::DeviceRemoved, "Device removed")
+                })?;
                 ensure!(node.access() == Access::Available, "Device unavailable");
                 match Capture::open(node) {
                     Ok(c) => {
@@ -110,7 +170,12 @@ impl Routes {
                         send(Event::Grabbed(route))?;
                     }
                     Err(e) if e.kind() == io::ErrorKind::ResourceBusy => send(Event::Busy(route))?,
-                    Err(e) => return Err(e).context("Could not capture device"),
+                    Err(e) => {
+                        return Err(anyhow::Error::new(e)).context(StopReason::new(
+                            HelperStopCause::DeviceRemoved,
+                            "Could not capture device",
+                        ));
+                    }
                 }
             }
             Action::Release(route) => {
@@ -204,11 +269,44 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some("--supervise-login".as_ref()) {
+        if let Err(error) = linux::supervise_login() {
+            let _ = write_sync(
+                &mut io::stdout().lock(),
+                &inputshare_ipc::SupervisorEvent::Shutdown {
+                    detail: format!("{error:#}"),
+                },
+            );
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
     let result = linux::start();
     #[cfg(target_os = "windows")]
     let result = windows::start();
-    if let Err(error) = result {
-        let _ = send(Event::Stopped(format!("{error:#}")));
-        std::process::exit(1);
+    match result {
+        Ok(()) => {
+            let _ = send(Event::Stopped {
+                cause: HelperStopCause::Orderly,
+                released: true,
+                detail: String::new(),
+            });
+        }
+        Err(error) => {
+            let (cause, released, detail) = match error.downcast_ref::<StopOutcome>() {
+                Some(outcome) => (outcome.cause, outcome.released, outcome.detail.clone()),
+                None => {
+                    let (c, d) = classify_error(&error);
+                    (c, true, d)
+                }
+            };
+            let _ = send(Event::Stopped {
+                cause,
+                released,
+                detail,
+            });
+            std::process::exit(1);
+        }
     }
 }

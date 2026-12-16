@@ -7,7 +7,7 @@
   <vendor_url>https://github.com/AayamPokhrel/InputShare</vendor_url>
   <action id="io.github.aayampokhrel.inputshare.helper">
     <description>Run InputShare hardware input helper</description>
-    <message>Authentication is required to capture and share local input devices with paired computers</message>
+    <message>Authentication is required to capture and share approved local input devices for this desktop session</message>
     <icon_name>inputshare</icon_name>
     <defaults>
       <allow_any>auth_admin</allow_any>

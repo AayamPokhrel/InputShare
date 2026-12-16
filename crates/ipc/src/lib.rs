@@ -1,5 +1,8 @@
 use anyhow::{Result, ensure};
-use inputshare_core::{Device, DeviceId, DeviceKind, Input, Layout, Route, Row, Side};
+use inputshare_core::{
+    ConnectivityState, Device, DeviceId, DeviceKind, DisconnectCause, Input, InputState, Layout,
+    NetworkScope, Route, Row, Side, TransportPath,
+};
 use inputshare_protocol::{MAX_PACKET, decode, frame};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
@@ -17,6 +20,40 @@ pub use windows::*;
 
 pub use inputshare_protocol::PORT;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateSummary {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedOverlayInfo {
+    pub local_node_id: String,
+    pub peer_node_id: String,
+    pub peer_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOverlayLink {
+    pub local_node_id: String,
+    pub peer_node_id: String,
+    pub peer_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub can_start: bool,
+    pub can_retry: bool,
+    pub can_resume_input: bool,
+    pub can_stop: bool,
+    pub can_switch_to_local: bool,
+    pub can_pair_tailscale: bool,
+    pub can_link_tailscale: bool,
+    pub can_unlink_tailscale: bool,
+}
+
 /// Local user actions. No input injection or file paths on this socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Command {
@@ -26,9 +63,29 @@ pub enum Command {
         addr: SocketAddr,
         listen: bool,
     },
+    PairDiscover(bool),
+    PairSelect(String),
+    PairTailscale {
+        node_id: String,
+        listen: bool,
+    },
+    CancelPair,
     Trust(String),
     Forget,
     Unlock,
+    Start,
+    RetryNow,
+    ResumeInput {
+        device_ids: Vec<DeviceId>,
+        allow_receive: bool,
+        remember_for_login: bool,
+        allow_internet_input: bool,
+    },
+    SetScope(NetworkScope),
+    SetAutoReconnect(bool),
+    SwitchToLocal,
+    LinkTailscale(bool),
+    UnlinkTailscale,
     Share(DeviceId, bool),
     Listen(SocketAddr),
     Connect(SocketAddr),
@@ -68,6 +125,7 @@ pub enum State {
     Unlocked,
     Listening,
     Connecting,
+    Authenticated,
     Connected,
 }
 
@@ -81,12 +139,48 @@ pub struct Snapshot {
     pub candidate: Option<String>,
     pub peer: Option<String>,
     pub rows: Vec<Row>,
+    pub strong_keys: Vec<DeviceId>,
     pub notice: String,
     pub layout: Layout,
     pub handoff: String,
+    pub connectivity: ConnectivityState,
+    pub path: TransportPath,
+    pub input_state: InputState,
+    pub scope: NetworkScope,
+    pub auto_reconnect: bool,
+    pub paused: bool,
+    pub resume_for_login: bool,
+    pub allow_receive: bool,
+    pub allow_internet_input: bool,
+    pub retry_in_secs: Option<u64>,
+    pub disconnect_cause: Option<DisconnectCause>,
+    pub release_unconfirmed: bool,
+    pub needs_review: Vec<String>,
+    pub provider_status: String,
+    pub provider_available: bool,
+    pub linked_overlay: Option<LinkedOverlayInfo>,
+    pub pending_overlay_link: Option<PendingOverlayLink>,
+    pub pair_candidates: Vec<CandidateSummary>,
+    pub tailscale_peers: Vec<CandidateSummary>,
+    pub lan_available_to_switch: bool,
+    pub pair_remaining_secs: Option<u64>,
+    pub settings_warning: Option<String>,
+    pub capabilities: Capabilities,
 }
 
 pub type Response = Result<Snapshot, String>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HelperStopCause {
+    Orderly,
+    EmergencyStop,
+    DesktopUnavailable,
+    PeerTimeout,
+    DeviceRemoved,
+    PermissionDenied,
+    ReleasePending,
+    Fault,
+}
 
 /// Private helper pipe messages. An armed helper is single-use.
 #[derive(Serialize, Deserialize)]
@@ -106,6 +200,7 @@ pub enum Action {
 #[derive(Serialize, Deserialize)]
 pub enum Event {
     Inventory(Vec<Device>),
+    KeyQuality(Vec<(DeviceId, bool)>),
     Armed,
     Pulse(u64),
     Prepared(Route),
@@ -113,8 +208,41 @@ pub enum Event {
     Released(Route),
     Busy(Route),
     Report(Route, Vec<Input>),
-    Stopped(String),
+    Stopped {
+        cause: HelperStopCause,
+        released: bool,
+        detail: String,
+    },
     GroupBusy(DeviceKind),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupervisorInit {
+    pub approved_devices: Vec<([u8; 16], DeviceKind)>,
+    pub allow_receive: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum SupervisorAction {
+    SpawnWorker,
+    StopWorker,
+    Action(Action),
+    Shutdown,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum SupervisorEvent {
+    Ready,
+    WorkerStarted,
+    Event(Event),
+    WorkerExited {
+        confirmed: bool,
+        cause: HelperStopCause,
+        detail: String,
+    },
+    Shutdown {
+        detail: String,
+    },
 }
 
 pub fn read_sync<T: DeserializeOwned>(input: &mut impl Read) -> io::Result<T> {

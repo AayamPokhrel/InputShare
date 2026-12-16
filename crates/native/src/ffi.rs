@@ -18,6 +18,7 @@ pub struct Node {
     kind: u32,
     bus: u32,
     access: u32,
+    strong_key: u32,
 }
 
 #[repr(C)]
@@ -42,6 +43,8 @@ unsafe extern "C" {
     fn is_session_watchdog(s: Handle, deadline_ms: u64) -> i32;
     fn is_session_seat(s: Handle) -> *const c_char;
     fn is_session_close(s: Handle);
+    fn is_login_session_id(uid: u32, out: *mut c_char, capacity: u32) -> i32;
+    fn is_login_session_ready(uid: u32, expected_id: *const c_char) -> i32;
     fn is_hotkey_open(node: *const Node) -> i32;
     fn is_hotkey_pressed(fd: i32) -> i32;
     fn is_capture_open(node: *const Node, out: *mut Handle) -> i32;
@@ -68,6 +71,9 @@ fn bytes(field: &[u8]) -> &[u8] {
 impl Node {
     pub fn attachment(&self) -> &[u8] {
         bytes(&self.attachment)
+    }
+    pub fn strong_key(&self) -> bool {
+        !self.attachment().is_empty() && self.strong_key != 0
     }
     pub fn token(&self) -> &[u8] {
         bytes(&self.path)
@@ -160,6 +166,21 @@ impl Session {
         // uinput is assigned to the default seat by udev.
         unsafe { CStr::from_ptr(is_session_seat(self.0)) }.to_bytes() == b"seat0"
     }
+}
+
+pub fn login_session_id(uid: u32) -> io::Result<String> {
+    let mut buf = [0u8; 128];
+    check(unsafe { is_login_session_id(uid, buf.as_mut_ptr().cast(), buf.len() as u32) })?;
+    let cstr = CStr::from_bytes_until_nul(&buf)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    Ok(cstr.to_string_lossy().into_owned())
+}
+
+pub fn login_session_ready(uid: u32, expected_id: &str) -> io::Result<()> {
+    let cstr = std::ffi::CString::new(expected_id)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    check(unsafe { is_login_session_ready(uid, cstr.as_ptr()) })?;
+    Ok(())
 }
 
 impl Monitor {

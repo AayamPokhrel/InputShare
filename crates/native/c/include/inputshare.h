@@ -9,7 +9,7 @@ enum { IS_AVAILABLE = 0, IS_RESTRICTED, IS_UNSUPPORTED };
 
 typedef struct {
     char path[512], node[256], group[512], name[256], seat[64], attachment[512];
-    uint32_t kind, bus, access;
+    uint32_t kind, bus, access, strong_key;
 } is_device;
 
 typedef struct {
@@ -36,6 +36,8 @@ int is_session_fd(is_session *session);
 int is_session_check(is_session *session);
 int is_session_watchdog(is_session *session, uint64_t deadline_ms);
 void is_session_close(is_session *session);
+int is_login_session_id(uint32_t uid, char *out, uint32_t capacity);
+int is_login_session_ready(uint32_t uid, const char *expected_id);
 
 int is_hotkey_open(const is_device *device);
 int is_hotkey_pressed(int fd);

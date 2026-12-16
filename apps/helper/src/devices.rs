@@ -6,6 +6,8 @@ use inputshare_native::{Node, Session, enumerate};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+pub type KeyQuality = Vec<(DeviceId, bool)>;
+
 pub struct Devices {
     pub nodes: BTreeMap<DeviceId, Node>,
     #[cfg(target_os = "linux")]
@@ -24,9 +26,10 @@ impl Devices {
         })
     }
 
-    pub fn refresh(&mut self, session: Option<&Session>) -> Result<Vec<Device>> {
+    pub fn refresh(&mut self, session: Option<&Session>) -> Result<(Vec<Device>, KeyQuality)> {
         let mut current = BTreeMap::new();
         let mut rows = Vec::new();
+        let mut quality = Vec::new();
         for node in enumerate(session)? {
             let old = self
                 .nodes
@@ -51,6 +54,7 @@ impl Devices {
                     .finalize();
                 key.copy_from_slice(&digest[..16]);
             }
+            let strong = key != [0; 16] && node.strong_key();
             rows.push(Device {
                 key,
                 id,
@@ -59,6 +63,7 @@ impl Devices {
                 bus: node.bus(),
                 access: node.access(),
             });
+            quality.push((id, strong));
             current.insert(id, node);
         }
         ensure!(current.len() <= MAX_DEVICES, "too many input devices");
@@ -81,7 +86,8 @@ impl Devices {
             );
         }
         rows.sort_by_key(|d| d.id);
-        Ok(rows)
+        quality.sort_by_key(|(id, _)| *id);
+        Ok((rows, quality))
     }
 
     #[cfg(target_os = "linux")]
@@ -100,10 +106,12 @@ impl Devices {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn check_shortcuts(&self) -> Result<()> {
+    pub fn check_shortcuts(&self) -> Result<bool> {
         for key in &self.shortcuts {
-            ensure!(!key.pressed()?, "Emergency stop");
+            if key.pressed()? {
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
 }

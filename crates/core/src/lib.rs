@@ -1,8 +1,10 @@
+mod connection;
 mod device;
 mod event;
 mod handoff;
 mod routing;
 
+pub use connection::*;
 pub use device::*;
 pub use event::*;
 pub use handoff::*;

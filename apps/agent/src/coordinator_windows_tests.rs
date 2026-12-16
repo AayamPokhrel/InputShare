@@ -12,28 +12,64 @@ fn keyboard(access: Access) -> Device {
     }
 }
 
+fn unlocked_desktop() -> DesktopStatus {
+    DesktopStatus {
+        active_unlocked: true,
+        sleeping: false,
+        locked: false,
+        display_off: false,
+        can_receive: true,
+        session_key: "win-1".into(),
+    }
+}
+
+fn test_agent(
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<(
+    Agent,
+    tokio::sync::mpsc::Receiver<Action>,
+    tokio::sync::mpsc::Sender<Event>,
+)> {
+    let (worker, commands, events) = Worker::simulated();
+    let (platform, _, _, _) =
+        PlatformWatcher::simulated(unlocked_desktop(), NetworkSnapshot::default());
+    let (lan, _, _, _) = LanManager::simulated();
+    let (ts, _) = TailscaleProvider::fake(ProviderSnapshot::not_installed());
+    let agent = Agent::with_backends(
+        Store::at(dir.join(name))?,
+        worker,
+        name.into(),
+        platform,
+        lan,
+        ts,
+    );
+    Ok((agent, commands, events))
+}
+
 #[tokio::test]
 async fn unsupported_keyboard_allows_recovery_but_not_sharing() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let (worker, _commands, _events) = Worker::simulated();
-    let mut agent = Agent::new(
-        Store::at(root.path().join("receiver"))?,
-        worker,
-        "Windows".into(),
-    );
-    agent.state = State::Unlocking;
-    assert!(agent.event(Event::Inventory(vec![])).is_err());
+    let (mut agent, _commands, _events) = test_agent(root.path(), "receiver")?;
+    agent.resume.worker_has_access = true;
+    agent.resume.pool_phase = PoolPhase::WaitingWorker;
     assert!(
         agent
-            .event(Event::Inventory(vec![keyboard(Access::Restricted)]))
+            .worker_event(WorkerEvent::Event(Event::Inventory(vec![])))
             .is_err()
     );
-    agent.event(Event::Inventory(vec![keyboard(Access::Unsupported)]))?;
-    assert_eq!(agent.state, State::Unlocked);
-    assert!(agent.command(Command::Share(9, true)).await.is_err());
     assert!(
-        matches!(agent.pool.hello("Windows".into()), Control::Hello { devices, .. } if devices.is_empty())
+        agent
+            .worker_event(WorkerEvent::Event(Event::Inventory(vec![keyboard(
+                Access::Restricted
+            )])))
+            .is_err()
     );
+    agent.worker_event(WorkerEvent::Event(Event::Inventory(vec![keyboard(
+        Access::Unsupported,
+    )])))?;
+    assert_eq!(agent.derive_state(), State::Unlocked);
+    assert!(agent.command(Command::Share(9, true)).await.is_err());
     agent.shutdown().await?;
     Ok(())
 }
@@ -41,12 +77,7 @@ async fn unsupported_keyboard_allows_recovery_but_not_sharing() -> Result<()> {
 #[tokio::test]
 async fn driver_backed_windows_device_can_unlock_and_share() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let (worker, _commands, _events) = Worker::simulated();
-    let mut agent = Agent::new(
-        Store::at(root.path().join("sender"))?,
-        worker,
-        "Windows".into(),
-    );
+    let (mut agent, _commands, _events) = test_agent(root.path(), "sender")?;
     let locked_mouse = Device {
         key: [10; 16],
         id: 10,
@@ -55,14 +86,15 @@ async fn driver_backed_windows_device_can_unlock_and_share() -> Result<()> {
         bus: Bus::Usb,
         access: Access::Restricted,
     };
-    agent.event(Event::Inventory(vec![
+    agent.worker_event(WorkerEvent::Event(Event::Inventory(vec![
         keyboard(Access::Restricted),
         locked_mouse,
-    ]))?;
-    assert_eq!(agent.state, State::Idle);
+    ])))?;
+    assert_eq!(agent.derive_state(), State::Idle);
     assert!(agent.notice.is_empty());
 
-    agent.state = State::Unlocking;
+    agent.resume.worker_has_access = true;
+    agent.resume.pool_phase = PoolPhase::WaitingWorker;
     let available_mouse = Device {
         key: [10; 16],
         id: 10,
@@ -71,15 +103,13 @@ async fn driver_backed_windows_device_can_unlock_and_share() -> Result<()> {
         bus: Bus::Usb,
         access: Access::Available,
     };
-    agent.event(Event::Inventory(vec![
+    agent.worker_event(WorkerEvent::Event(Event::Inventory(vec![
         keyboard(Access::Available),
         available_mouse.clone(),
-    ]))?;
-    assert_eq!(agent.state, State::Unlocked);
+    ])))?;
+    assert_eq!(agent.derive_state(), State::Unlocked);
     agent.command(Command::Share(10, true)).await?;
-    assert!(
-        matches!(agent.pool.hello("Windows".into()), Control::Hello { devices, .. } if devices == [available_mouse])
-    );
+    assert_eq!(agent.pool.row(Side::Local, 10)?.stage, Stage::Home);
     agent.shutdown().await?;
     Ok(())
 }
@@ -87,14 +117,14 @@ async fn driver_backed_windows_device_can_unlock_and_share() -> Result<()> {
 #[tokio::test]
 async fn linux_device_can_be_prepared_and_received() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let (worker, mut commands, _events) = Worker::simulated();
-    let mut agent = Agent::new(
-        Store::at(root.path().join("receiver"))?,
-        worker,
-        "Windows".into(),
-    );
-    agent.state = State::Unlocking;
-    agent.event(Event::Inventory(vec![keyboard(Access::Unsupported)]))?;
+    let (mut agent, mut commands, _events) = test_agent(root.path(), "receiver")?;
+    agent.resume.worker_has_access = true;
+    agent.resume.pool_phase = PoolPhase::WaitingWorker;
+    agent.worker_event(WorkerEvent::Event(Event::Inventory(vec![keyboard(
+        Access::Unsupported,
+    )])))?;
+    agent.resume.pool_phase = PoolPhase::Active;
+    agent.resume.input_state = InputState::Active;
     let mouse = Device {
         key: [7; 16],
         id: 7,

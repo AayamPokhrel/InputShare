@@ -104,3 +104,54 @@ done:
     else *out = s;
     return rc;
 }
+
+int is_login_session_id(uint32_t uid, char *out, uint32_t capacity) {
+    if (!out || capacity < 2) return -EINVAL;
+    char *id = NULL;
+    int rc = sd_uid_get_display(uid, &id);
+    if (rc < 0 || !id) {
+        free(id);
+        return rc < 0 ? rc : -ENOENT;
+    }
+    size_t len = strlen(id);
+    if (len >= capacity) {
+        free(id);
+        return -ENAMETOOLONG;
+    }
+    memcpy(out, id, len + 1);
+    free(id);
+    return 0;
+}
+
+int is_login_session_ready(uint32_t uid, const char *expected_id) {
+    if (!expected_id || !*expected_id) return -EINVAL;
+    char *id = NULL;
+    char *type = NULL;
+    sd_bus *bus = NULL;
+    sd_bus_message *reply = NULL;
+    int rc = -EACCES;
+    int locked = 1, sleeping = 1;
+    const char *path = NULL;
+    if (sd_uid_get_display(uid, &id) < 0 || !id || strcmp(id, expected_id) != 0) goto done;
+    if (sd_session_get_type(id, &type) < 0 || !type ||
+        (strcmp(type, "wayland") && strcmp(type, "x11")) ||
+        sd_session_is_remote(id) != 0 ||
+        sd_session_is_active(id) <= 0) goto done;
+    if (sd_bus_open_system(&bus) < 0 ||
+        sd_bus_set_method_call_timeout(bus, 200000) < 0 ||
+        sd_bus_call_method(bus, LOGIN, MANAGER, LOGIN ".Manager", "GetSession",
+                           NULL, &reply, "s", id) < 0 ||
+        sd_bus_message_read(reply, "o", &path) <= 0) goto done;
+    if (sd_bus_get_property_trivial(bus, LOGIN, path, LOGIN ".Session",
+                                    "LockedHint", NULL, 'b', &locked) < 0 || locked ||
+        sd_bus_get_property_trivial(bus, LOGIN, MANAGER, LOGIN ".Manager",
+                                    "PreparingForSleep", NULL, 'b', &sleeping) < 0 || sleeping)
+        goto done;
+    rc = 0;
+done:
+    if (reply) sd_bus_message_unref(reply);
+    if (bus) sd_bus_unref(bus);
+    free(type);
+    free(id);
+    return rc;
+}
