@@ -30,7 +30,7 @@ $IsArm64 = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW64
 $Inf = Join-Path $PSScriptRoot 'inputshare_filter.inf'
 if (Test-Path $Inf) {
     $Section = if ($IsArm64) { 'DefaultUninstall.NTarm64' } else { 'DefaultUninstall.NTamd64' }
-    & $Rundll32 setupapi.dll,InstallHinfSection $Section 132 $Inf
+    & $Rundll32 setupapi.dll,InstallHinfSection $Section 132 $Inf | Out-Null
 }
 & sc.exe delete inputshare_filter 2>$null | Out-Null
 

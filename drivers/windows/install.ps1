@@ -26,12 +26,18 @@ $BcdEdit = Join-Path $SysDir 'bcdedit.exe'
 $IsArm64 = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64'
 
 & $PnPUtil /add-driver $Inf /install
-if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
+if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010 -and $LASTEXITCODE -ne 259) {
     throw "pnputil failed with exit code $LASTEXITCODE"
 }
 if (-not (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\inputshare_filter')) {
     $Section = if ($IsArm64) { 'DefaultInstall.NTarm64' } else { 'DefaultInstall.NTamd64' }
-    & $Rundll32 setupapi.dll,InstallHinfSection $Section 132 $Inf
+    $StagedInf = Get-ChildItem (Join-Path $SysDir 'DriverStore\FileRepository\inputshare_filter.inf_*') -Filter 'inputshare_filter.inf' -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+    $TargetInf = if ($StagedInf) { $StagedInf } else { $Inf }
+    & $Rundll32 setupapi.dll,InstallHinfSection $Section 132 $TargetInf | Out-Null
+}
+if (-not (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\inputshare_filter')) {
+    throw 'inputshare_filter service registration did not complete'
 }
 
 $Classes = @(

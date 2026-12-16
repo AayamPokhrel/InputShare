@@ -1,5 +1,5 @@
 #ifndef ProductVersion
-  #define ProductVersion "0.2.1"
+  #define ProductVersion "0.2.2"
 #endif
 #ifndef TargetArch
   #define TargetArch "x64"
@@ -125,31 +125,28 @@ begin
   RegDeleteKeyIfEmpty(HKCU, 'Software\InputShare');
 end;
 
-function PowerShellExe: String;
-var
-  NativePs: String;
-begin
-  NativePs := ExpandConstant('{win}\Sysnative\WindowsPowerShell\v1.0\powershell.exe');
-  if FileExists(NativePs) then
-    Result := NativePs
-  else
-    Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-end;
-
 procedure InstallFilterDriver;
 var
   ErrorCode: Integer;
-  StartOpts, Msg: String;
+  StartOpts, Msg, Detail: String;
+  Launched: Boolean;
 begin
   if not FileExists(ExpandConstant('{app}\driver\install.ps1')) then Exit;
-  if not ShellExec('runas', PowerShellExe,
+  Launched := ShellExec('runas',
+    ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{app}\driver\install.ps1"'),
-    '', SW_HIDE, ewWaitUntilTerminated, ErrorCode) or (ErrorCode <> 0) then begin
-    if not WizardSilent() then
+    ExpandConstant('{app}\driver'), SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+  if not Launched or (ErrorCode <> 0) then begin
+    if not WizardSilent() then begin
+      if not Launched then
+        Detail := SysErrorMessage(ErrorCode) + ' (' + IntToStr(ErrorCode) + ')'
+      else
+        Detail := 'exit code ' + IntToStr(ErrorCode);
       MsgBox(
-        'InputShare was installed, but the filter driver installation did not complete (' + IntToStr(ErrorCode) + '). ' +
+        'InputShare was installed, but the filter driver installation did not complete: ' + Detail + '. ' +
         'You can install it later by running "' + ExpandConstant('{app}\driver\install.ps1') + '" as Administrator.',
         mbInformation, MB_OK);
+    end;
     Exit;
   end;
 
@@ -172,9 +169,10 @@ var
 begin
   if not FileExists(ExpandConstant('{app}\driver\uninstall.ps1')) then Exit;
   if not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\inputshare_filter') then Exit;
-  ShellExec('runas', PowerShellExe,
+  ShellExec('runas',
+    ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{app}\driver\uninstall.ps1"'),
-    '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+    ExpandConstant('{app}\driver'), SW_HIDE, ewWaitUntilTerminated, ErrorCode);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
