@@ -119,14 +119,15 @@ static VOID CompletePendingRead(
 static WDFREQUEST PopPendingReadLocked(_In_opt_ WDFFILEOBJECT ownerFile) {
     WDFREQUEST found = NULL;
     WDFREQUEST retrieved = NULL;
-    if (!ownerFile || !g_ControlReadQueue) {
+    WDFQUEUE queue = g_ControlReadQueue;
+    if (!ownerFile || !queue) {
         return NULL;
     }
-    NTSTATUS status = WdfIoQueueFindRequest(g_ControlReadQueue, NULL, ownerFile, NULL, &found);
+    NTSTATUS status = WdfIoQueueFindRequest(queue, NULL, ownerFile, NULL, &found);
     if (!NT_SUCCESS(status) || !found) {
         return NULL;
     }
-    status = WdfIoQueueRetrieveFoundRequest(g_ControlReadQueue, found, &retrieved);
+    status = WdfIoQueueRetrieveFoundRequest(queue, found, &retrieved);
     WdfObjectDereference(found);
     return NT_SUCCESS(status) ? retrieved : NULL;
 }
@@ -375,6 +376,9 @@ static VOID FilterKeyboardServiceCallback(
     _In_ PVOID SystemArgument2,
     _Inout_ PVOID SystemArgument3
 ) {
+    if (!NormalContext) {
+        return;
+    }
     WDFDEVICE device = WdfWdmDeviceGetWdfDeviceHandle((PDEVICE_OBJECT)NormalContext);
     PFILTER_DEVICE_CONTEXT ctx = FilterDeviceGetContext(device);
     PKEYBOARD_INPUT_DATA start = (PKEYBOARD_INPUT_DATA)SystemArgument1;
@@ -478,6 +482,9 @@ static VOID FilterMouseServiceCallback(
     _In_ PVOID SystemArgument2,
     _Inout_ PVOID SystemArgument3
 ) {
+    if (!NormalContext) {
+        return;
+    }
     WDFDEVICE device = WdfWdmDeviceGetWdfDeviceHandle((PDEVICE_OBJECT)NormalContext);
     PFILTER_DEVICE_CONTEXT ctx = FilterDeviceGetContext(device);
     PMOUSE_INPUT_DATA start = (PMOUSE_INPUT_DATA)SystemArgument1;
@@ -1051,6 +1058,10 @@ VOID FilterEvtDeviceCleanup(_In_ WDFOBJECT object) {
     }
     WdfSpinLockRelease(ctx->Lock);
 
+    if (ctx->LeaseTimer) {
+        WdfTimerStop(ctx->LeaseTimer, TRUE);
+    }
+
     if (ctx->Link.Flink != NULL && ctx->Link.Blink != NULL && !IsListEmpty(&ctx->Link)) {
         RemoveEntryList(&ctx->Link);
         InitializeListHead(&ctx->Link);
@@ -1065,9 +1076,6 @@ VOID FilterEvtDeviceCleanup(_In_ WDFOBJECT object) {
     }
     WdfWaitLockRelease(g_GlobalLock);
 
-    if (ctx->LeaseTimer) {
-        WdfTimerStop(ctx->LeaseTimer, TRUE);
-    }
     if (hasPending) {
         CompletePendingRead(pending, &batch, STATUS_DEVICE_NOT_CONNECTED);
     }

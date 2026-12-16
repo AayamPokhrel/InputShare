@@ -91,16 +91,25 @@ static uint32_t usage_kind(USHORT page, USHORT usage) {
     return 0;
 }
 
-static uint32_t hid_kind(const WCHAR *path, DEVINST dev) {
+static int ignored_usage(USHORT page, USHORT usage) {
+    if (page == 0x0d && (usage == 1 || usage == 2 || usage == 4)) return 1;
+    if (page == 1 && (usage == 4 || usage == 5 || usage == 8)) return 2;
+    return 0;
+}
+
+static uint32_t hid_kind(const WCHAR *path, DEVINST dev, int *ignored) {
     uint32_t kind = 0;
+    if (ignored) *ignored = 0;
     HANDLE handle = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                 NULL, OPEN_EXISTING, 0, NULL);
     if (handle != INVALID_HANDLE_VALUE) {
         PHIDP_PREPARSED_DATA preparsed = NULL;
         if (HidD_GetPreparsedData(handle, &preparsed)) {
             HIDP_CAPS caps = {0};
-            if (HidP_GetCaps(preparsed, &caps) == HIDP_STATUS_SUCCESS)
+            if (HidP_GetCaps(preparsed, &caps) == HIDP_STATUS_SUCCESS) {
                 kind = usage_kind(caps.UsagePage, caps.Usage);
+                if (ignored && !kind) *ignored = ignored_usage(caps.UsagePage, caps.Usage);
+            }
             HidD_FreePreparsedData(preparsed);
         }
         CloseHandle(handle);
@@ -115,6 +124,14 @@ static uint32_t hid_kind(const WCHAR *path, DEVINST dev) {
                 if (contains(id, L"HID_DEVICE_UP:000D_U:0005")) return IS_TRACKPAD;
                 if (contains(id, L"HID_DEVICE_UP:0001_U:0006")) kind = IS_KEYBOARD;
                 if (contains(id, L"HID_DEVICE_UP:0001_U:0002")) kind = IS_MOUSE;
+                if (ignored && !*ignored) {
+                    if (contains(id, L"HID_DEVICE_UP:000D_U:0001") ||
+                        contains(id, L"HID_DEVICE_UP:000D_U:0002") ||
+                        contains(id, L"HID_DEVICE_UP:000D_U:0004")) *ignored = 1;
+                    else if (contains(id, L"HID_DEVICE_UP:0001_U:0004") ||
+                             contains(id, L"HID_DEVICE_UP:0001_U:0005") ||
+                             contains(id, L"HID_DEVICE_UP:0001_U:0008")) *ignored = 2;
+                }
             }
         }
     }
@@ -280,8 +297,51 @@ static int describe(const WCHAR *path, DEVINST leaf, uint32_t kind, isw_device *
     return 1;
 }
 
+typedef struct {
+    char token[640];
+    int mask;
+} ignored_token;
+
+static void record_ignored(ignored_token *ignored, uint32_t *ignored_count, uint32_t capacity,
+                           const WCHAR *path, DEVINST dev, int mask) {
+    if (!mask) return;
+    isw_device dummy = {0};
+    if (!describe(path, dev, IS_MOUSE, &dummy)) return;
+    for (uint32_t i = 0; i < *ignored_count; ++i) {
+        if (!strcmp(ignored[i].token, dummy.token)) {
+            ignored[i].mask |= mask;
+            return;
+        }
+    }
+    if (*ignored_count < capacity) {
+        strcpy_s(ignored[*ignored_count].token, sizeof ignored[*ignored_count].token, dummy.token);
+        ignored[(*ignored_count)++].mask = mask;
+    }
+}
+
+static void filter_ignored(isw_device *nodes, uint32_t *count,
+                           const ignored_token *ignored, uint32_t ignored_count) {
+    if (!ignored_count || !*count) return;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < *count; ++i) {
+        int mask = 0;
+        for (uint32_t j = 0; j < ignored_count; ++j) {
+            if (!strcmp(nodes[i].token, ignored[j].token)) {
+                mask = ignored[j].mask;
+                break;
+            }
+        }
+        int drop_digitizer = (mask & 1) && nodes[i].kind != IS_TRACKPAD &&
+                             (nodes[i].kind == IS_MOUSE || !nodes[i].boot_kind);
+        int drop_controller = (mask & 2) && nodes[i].kind != IS_TRACKPAD && !nodes[i].boot_kind;
+        if (!drop_digitizer && !drop_controller) nodes[kept++] = nodes[i];
+    }
+    *count = kept;
+}
+
 static DWORD interfaces(const GUID *guid, uint32_t class_kind, const raw_device *raw,
-                        UINT raw_count, isw_device *nodes, uint32_t capacity, uint32_t *count) {
+                        UINT raw_count, isw_device *nodes, uint32_t capacity, uint32_t *count,
+                        ignored_token *ignored, uint32_t *ignored_count) {
     HDEVINFO set = SetupDiGetClassDevsW(guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (set == INVALID_HANDLE_VALUE) return GetLastError();
     DWORD error = ERROR_SUCCESS;
@@ -303,13 +363,18 @@ static DWORD interfaces(const GUID *guid, uint32_t class_kind, const raw_device 
         info.cbSize = sizeof info;
         if (SetupDiGetDeviceInterfaceDetailW(set, &interface, detail, bytes, NULL, &info)) {
             uint32_t kind = class_kind;
-            uint32_t hid = hid_kind(detail->DevicePath, info.DevInst);
+            int ignored_mask = 0;
+            uint32_t hid = hid_kind(detail->DevicePath, info.DevInst, &ignored_mask);
+            if (ignored && ignored_mask) {
+                record_ignored(ignored, ignored_count, capacity,
+                               detail->DevicePath, info.DevInst, ignored_mask);
+            }
             if (hid) kind = hid;
             for (UINT i = 0; i < raw_count; ++i)
                 if (!_wcsicmp(raw[i].path, detail->DevicePath) && raw[i].kind && !hid)
                     kind = raw[i].kind;
             isw_device node = {0};
-            if (kind && describe(detail->DevicePath, info.DevInst, kind, &node)) {
+            if (!ignored_mask && kind && describe(detail->DevicePath, info.DevInst, kind, &node)) {
                 if (*count == capacity) { free(detail); error = ERROR_MORE_DATA; break; }
                 nodes[(*count)++] = node;
             }
@@ -362,12 +427,23 @@ DWORD isw_enumerate(isw_device *nodes, uint32_t capacity, uint32_t *count) {
     if (error) return error;
     GUID hid;
     HidD_GetHidGuid(&hid);
-    error = interfaces(&hid, 0, raw, raw_count, nodes, capacity, count);
-    if (!error) error = interfaces(&GUID_DEVINTERFACE_KEYBOARD, IS_KEYBOARD,
-                                   raw, raw_count, nodes, capacity, count);
-    if (!error) error = interfaces(&GUID_DEVINTERFACE_MOUSE, IS_MOUSE,
-                                   raw, raw_count, nodes, capacity, count);
-    if (!error) mark_driver_devices(nodes, *count);
+    ignored_token *ignored = calloc(capacity, sizeof *ignored);
+    uint32_t ignored_count = 0;
+    if (!ignored) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+    } else {
+        error = interfaces(&hid, 0, raw, raw_count, nodes, capacity, count,
+                           ignored, &ignored_count);
+        if (!error) error = interfaces(&GUID_DEVINTERFACE_KEYBOARD, IS_KEYBOARD,
+                                       raw, raw_count, nodes, capacity, count,
+                                       ignored, &ignored_count);
+        if (!error) error = interfaces(&GUID_DEVINTERFACE_MOUSE, IS_MOUSE,
+                                       raw, raw_count, nodes, capacity, count,
+                                       ignored, &ignored_count);
+        if (!error) filter_ignored(nodes, count, ignored, ignored_count);
+        if (!error) mark_driver_devices(nodes, *count);
+        free(ignored);
+    }
     for (UINT i = 0; i < raw_count; ++i) free(raw[i].path);
     free(raw);
     return error;

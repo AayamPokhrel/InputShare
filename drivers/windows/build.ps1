@@ -74,7 +74,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Driver compilation failed' }
     ntoskrnl.lib hal.lib wmilib.lib wdfdriverentry.lib wdfldr.lib bufferoverflowfastfailk.lib
 if ($LASTEXITCODE -ne 0) { throw 'Driver link failed' }
 
-$Version = '0.2.0.0'
+$Version = '0.2.1.0'
 $CargoToml = Join-Path $Root 'Cargo.toml'
 if (Test-Path $CargoToml) {
     $m = Select-String -Path $CargoToml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1

@@ -114,14 +114,21 @@ fn group(interfaces: &[Interface], unlocked: bool) -> Vec<Node> {
     for kinds in groups.into_values() {
         let primary = kinds.values().filter(|i| i.primary()).count();
         for &interface in kinds.values() {
-            // A precision pad's compatibility mouse and macro collections
-            // on a composite keyboard or mouse are not separate peripherals.
+            // A precision pad's compatibility mouse, macro collections on a
+            // composite keyboard or mouse, internal USB function controllers
+            // alongside a built-in keyboard, and multi-protocol USB receivers
+            // that cannot confirm an attached peripheral are excluded.
             if (interface.kind == 2 && kinds.contains_key(&3))
                 || (interface.kind != 3 && primary != 0 && !interface.primary())
+                || (internal_keyboard
+                    && interface.bus == 1
+                    && interface.kind == 1
+                    && interface.internal_usb != 0)
+                || (interface.bus == 2 && primary > 1 && interface.primary())
             {
                 continue;
             }
-            let mut node = Node {
+            let node = Node {
                 interface: *interface,
                 access: if interface.driver_available != 0 {
                     if unlocked {
@@ -133,16 +140,6 @@ fn group(interfaces: &[Interface], unlocked: bool) -> Vec<Node> {
                     Access::Unsupported
                 },
             };
-            // A receiver can advertise both boot protocols even with every
-            // wireless device switched off. Keep these interfaces inspectable.
-            if (node.bus() == Bus::Usb && primary > 1 && interface.primary())
-                || (internal_keyboard
-                    && node.bus() == Bus::Internal
-                    && node.kind() == DeviceKind::Keyboard
-                    && interface.internal_usb != 0)
-            {
-                node.access = Access::Unconfirmed;
-            }
             devices.push(node);
         }
     }
@@ -806,12 +803,8 @@ mod tests {
                     (Bus::Usb, DeviceKind::Mouse),
                 ]
             );
-            assert_eq!(
-                rows.iter()
-                    .filter(|n| n.access() == Access::Unconfirmed)
-                    .count(),
-                3
-            );
+            assert_eq!(rows.len(), 4);
+            assert!(rows.iter().all(|n| n.access() != Access::Unconfirmed));
             devices.reverse();
         }
     }

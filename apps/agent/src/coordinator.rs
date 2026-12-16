@@ -8,6 +8,40 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
+#[cfg(target_os = "windows")]
+fn filter_driver_registered() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
+    };
+    let subkey: Vec<u16> = "SYSTEM\\CurrentControlSet\\Services\\inputshare_filter\0"
+        .encode_utf16()
+        .collect();
+    let mut key = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+    if rc == 0 {
+        unsafe { RegCloseKey(key) };
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_idle_notice(devices: &[inputshare_core::Device]) -> String {
+    if devices
+        .iter()
+        .any(|d| matches!(d.access, Access::Available | Access::Restricted))
+    {
+        return String::new();
+    }
+    if filter_driver_registered() {
+        "Filter driver installed; reboot with Test Signing (or Microsoft-signed driver) to send input."
+            .into()
+    } else {
+        "Windows devices stay local. Install the InputShare filter driver to send input.".into()
+    }
+}
+
 enum Job {
     Candidate(Vec<u8>),
     Session(Link, Control),
@@ -354,14 +388,8 @@ impl Agent {
                 } else if self.state == State::Starting {
                     self.state = State::Idle;
                     #[cfg(target_os = "windows")]
-                    if self.notice.is_empty()
-                        && !devices
-                            .iter()
-                            .any(|d| matches!(d.access, Access::Available | Access::Restricted))
-                    {
-                        self.notice =
-                            "Windows devices stay local. Install the InputShare filter driver to send input."
-                                .into();
+                    if self.notice.is_empty() {
+                        self.notice = windows_idle_notice(&devices);
                     }
                 }
                 self.pool.inventory(devices)?;

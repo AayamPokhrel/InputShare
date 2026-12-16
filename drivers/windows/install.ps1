@@ -15,13 +15,23 @@ if (Test-Path $Cer) {
     Import-Certificate -FilePath $Cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
 }
 
-& pnputil.exe /add-driver $Inf /install
+$SysDir = if (-not [Environment]::Is64BitProcess -and (Test-Path "$env:SystemRoot\Sysnative\pnputil.exe")) {
+    "$env:SystemRoot\Sysnative"
+} else {
+    "$env:SystemRoot\System32"
+}
+$PnPUtil = Join-Path $SysDir 'pnputil.exe'
+$Rundll32 = Join-Path $SysDir 'rundll32.exe'
+$BcdEdit = Join-Path $SysDir 'bcdedit.exe'
+$IsArm64 = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64'
+
+& $PnPUtil /add-driver $Inf /install
 if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
     throw "pnputil failed with exit code $LASTEXITCODE"
 }
 if (-not (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\inputshare_filter')) {
-    $Section = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'DefaultInstall.NTarm64' } else { 'DefaultInstall.NTamd64' }
-    & rundll32.exe setupapi.dll,InstallHinfSection $Section 132 $Inf
+    $Section = if ($IsArm64) { 'DefaultInstall.NTarm64' } else { 'DefaultInstall.NTamd64' }
+    & $Rundll32 setupapi.dll,InstallHinfSection $Section 132 $Inf
 }
 
 $Classes = @(
@@ -46,4 +56,14 @@ foreach ($Entry in $Classes) {
     Set-ItemProperty -Path $Entry.Path -Name UpperFilters -Value ([string[]]$Updated) -Type MultiString
 }
 
-Write-Output 'Installed inputshare_filter. Reboot Windows (with Test Signing enabled if using the test cert) to attach to keyboard and mouse stacks.'
+Write-Output 'Installed inputshare_filter.'
+if (Test-Path $Cer) {
+    $Bcd = & $BcdEdit /enum '{current}' 2>$null | Out-String
+    if ($Bcd -match 'testsigning\s+(Yes|On|1)') {
+        Write-Output 'Test Signing is enabled. Reboot Windows to attach inputshare_filter to keyboard and mouse stacks.'
+    } else {
+        Write-Output "This driver is test-signed. Enable Test Signing as Administrator ('bcdedit /set testsigning on', with Secure Boot disabled) and reboot Windows to load inputshare_filter.sys."
+    }
+} else {
+    Write-Output 'Reboot Windows to attach inputshare_filter to keyboard and mouse stacks.'
+}

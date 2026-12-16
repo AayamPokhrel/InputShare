@@ -1,5 +1,5 @@
 #ifndef ProductVersion
-  #define ProductVersion "0.2.0"
+  #define ProductVersion "0.2.1"
 #endif
 #ifndef TargetArch
   #define TargetArch "x64"
@@ -40,6 +40,7 @@ UninstallDisplayIcon={app}\inputshare-desktop.exe
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 Name: "startup"; Description: "Start the background agent when I sign in"; Flags: unchecked
 Name: "path"; Description: "Add command-line tools to my user PATH"
+Name: "driver"; Description: "Install Windows input capture filter driver (allows sharing Windows keyboards and mice; requires administrator approval and reboot)"
 
 [Files]
 Source: "{#BuildDir}\inputshare.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -124,6 +125,58 @@ begin
   RegDeleteKeyIfEmpty(HKCU, 'Software\InputShare');
 end;
 
+function PowerShellExe: String;
+var
+  NativePs: String;
+begin
+  NativePs := ExpandConstant('{win}\Sysnative\WindowsPowerShell\v1.0\powershell.exe');
+  if FileExists(NativePs) then
+    Result := NativePs
+  else
+    Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+end;
+
+procedure InstallFilterDriver;
+var
+  ErrorCode: Integer;
+  StartOpts, Msg: String;
+begin
+  if not FileExists(ExpandConstant('{app}\driver\install.ps1')) then Exit;
+  if not ShellExec('runas', PowerShellExe,
+    ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{app}\driver\install.ps1"'),
+    '', SW_HIDE, ewWaitUntilTerminated, ErrorCode) or (ErrorCode <> 0) then begin
+    if not WizardSilent() then
+      MsgBox(
+        'InputShare was installed, but the filter driver installation did not complete (' + IntToStr(ErrorCode) + '). ' +
+        'You can install it later by running "' + ExpandConstant('{app}\driver\install.ps1') + '" as Administrator.',
+        mbInformation, MB_OK);
+    Exit;
+  end;
+
+  Msg := 'The InputShare filter driver was installed. Reboot Windows to activate keyboard and mouse sharing.';
+  if FileExists(ExpandConstant('{app}\driver\InputShareTest.cer')) then begin
+    if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control', 'SystemStartOptions', StartOpts) then
+      StartOpts := '';
+    if Pos('TESTSIGNING', Uppercase(StartOpts)) = 0 then
+      Msg := Msg + #13#10#13#10 +
+        'Note: This driver is test-signed. Unless Test Signing is already enabled for the next boot, ' +
+        'run "bcdedit /set testsigning on" in an elevated Command Prompt (with Secure Boot off) before rebooting so Windows can load inputshare_filter.sys.';
+  end;
+  if not WizardSilent() then
+    MsgBox(Msg, mbInformation, MB_OK);
+end;
+
+procedure UninstallFilterDriver;
+var
+  ErrorCode: Integer;
+begin
+  if not FileExists(ExpandConstant('{app}\driver\uninstall.ps1')) then Exit;
+  if not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\inputshare_filter') then Exit;
+  ShellExec('runas', PowerShellExe,
+    ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{app}\driver\uninstall.ps1"'),
+    '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Value, Unused: String;
@@ -145,9 +198,11 @@ begin
     end;
   end else
     RemoveInstalledPath;
+  if WizardIsTaskSelected('driver') then InstallFilterDriver;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then UninstallFilterDriver;
   if CurUninstallStep = usPostUninstall then RemoveInstalledPath;
 end;
