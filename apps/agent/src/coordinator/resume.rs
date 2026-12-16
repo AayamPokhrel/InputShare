@@ -1,3 +1,4 @@
+#[cfg(any(target_os = "linux", test))]
 use crate::worker::LoginSupervisor;
 use anyhow::{Result, bail, ensure};
 use inputshare_core::{

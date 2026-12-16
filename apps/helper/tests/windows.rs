@@ -21,18 +21,22 @@ async fn helper(session: bool) -> (Child, ChildStdin, ChildStdout) {
         .unwrap();
     let stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
-    let event = timeout(Duration::from_secs(10), read::<Event>(&mut stdout))
-        .await
-        .unwrap()
-        .unwrap();
-    match event {
-        Event::Inventory(devices) => {
-            if !session {
-                assert!(devices.iter().all(|d| d.access != Access::Available));
+    loop {
+        let event = timeout(Duration::from_secs(10), read::<Event>(&mut stdout))
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            Event::KeyQuality(_) => continue,
+            Event::Inventory(devices) => {
+                if !session {
+                    assert!(devices.iter().all(|d| d.access != Access::Available));
+                }
+                break;
             }
+            Event::Stopped { detail, .. } => panic!("helper startup failed: {detail}"),
+            _ => panic!("helper did not return an inventory"),
         }
-        Event::Stopped { detail, .. } => panic!("helper startup failed: {detail}"),
-        _ => panic!("helper did not return an inventory"),
     }
     (child, stdin, stdout)
 }

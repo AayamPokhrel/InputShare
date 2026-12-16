@@ -1,13 +1,16 @@
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(any(target_os = "linux", test))]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use inputshare_core::ReleaseOutcome;
-use inputshare_ipc::{
-    Action, Event, HelperStopCause, SupervisorAction, SupervisorEvent, SupervisorInit, read, write,
-};
+use inputshare_ipc::{Action, Event, HelperStopCause, SupervisorAction, read, write};
+#[cfg(any(target_os = "linux", test))]
+use inputshare_ipc::{SupervisorEvent, SupervisorInit};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::process::Stdio;
+#[cfg(any(target_os = "linux", test))]
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};

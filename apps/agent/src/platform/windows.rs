@@ -31,10 +31,9 @@ use windows_sys::Win32::System::Power::{
     POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTS_CONNECTSTATE_CLASS, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
-    WTS_CURRENT_SERVER_HANDLE, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
-    WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSConnectState,
-    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
+    NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS,
+    WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSConnectState, WTSFreeMemory,
+    WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
     WTSRegisterSessionNotification, WTSSessionInfoEx, WTSUnRegisterSessionNotification,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
@@ -45,7 +44,6 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcessToken,
-    ProcessIdToSessionId,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -53,6 +51,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW, RegisterClassExW,
     SM_REMOTESESSION, SetWindowLongPtrW, TranslateMessage, WM_NCCREATE, WM_POWERBROADCAST, WM_QUIT,
     WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT,
+    WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
 };
 
 pub fn boottime_ms() -> u64 {
@@ -386,6 +386,10 @@ impl WindowCtx {
     }
 }
 
+fn guid_eq(a: &windows_sys::core::GUID, b: &windows_sys::core::GUID) -> bool {
+    (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -412,7 +416,7 @@ unsafe extern "system" fn window_proc(
                     ctx.update_desktop();
                 } else if code == PBT_POWERSETTINGCHANGE && lparam != 0 {
                     let setting = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
-                    if setting.PowerSetting == GUID_SESSION_DISPLAY_STATUS
+                    if guid_eq(&setting.PowerSetting, &GUID_SESSION_DISPLAY_STATUS)
                         && setting.DataLength == size_of::<u32>() as u32
                     {
                         let state = unsafe { *setting.Data.as_ptr().cast::<u32>() };
