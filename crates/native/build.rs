@@ -4,6 +4,7 @@ fn main() {
     let target = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target == "windows" {
         println!("cargo:rerun-if-changed=c");
+        println!("cargo:rerun-if-changed=../../drivers/windows/inputshare_filter.h");
         assert_eq!(
             env::var("CARGO_CFG_TARGET_ENV").as_deref(),
             Ok("msvc"),
@@ -14,12 +15,13 @@ fn main() {
             .std("c17")
             .include("c/include")
             .include("c/windows")
+            .include("../../drivers/windows")
             .define("UNICODE", None)
             .define("_UNICODE", None)
             .define("_WIN32_WINNT", "0x0A00")
             .flag_if_supported("/W4")
             .flag_if_supported("/guard:cf");
-        for file in ["discovery", "session", "output", "supervisor"] {
+        for file in ["discovery", "session", "output", "supervisor", "capture"] {
             build.file(format!("c/windows/{file}.c"));
         }
         build.compile("inputshare_windows");

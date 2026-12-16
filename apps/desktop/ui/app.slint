@@ -1,5 +1,8 @@
 import { Palette, LineEdit, AboutSlint, ListView, ComboBox } from "std-widgets.slint";
-import "../../../assets/fonts/Inter.ttf";
+import "../../../assets/fonts/OverpassNerdFontPropo-Regular.otf";
+import "../../../assets/fonts/OverpassNerdFontPropo-SemiBold.otf";
+import "../../../assets/fonts/OverpassNerdFontPropo-Bold.otf";
+import "../../../assets/fonts/OverpassMNerdFontMono-Regular.otf";
 
 global Theme {
     private property <color> system-background: Palette.background;
@@ -98,7 +101,7 @@ component Computer inherits Rectangle {
             alignment: center;
             spacing: 3px;
             Muted { text: root.caption; height: 18px; }
-            Label { text: root.name; font-size: 17px; font-weight: 650; height: 24px; }
+            Label { text: root.name; font-size: 17px; font-weight: 700; height: 24px; }
         }
     }
 }
@@ -126,7 +129,7 @@ export component About inherits Window {
     in property <string> version;
     VerticalLayout {
         padding: 18px;
-        Label { text: "InputShare  " + root.version; font-weight: 650; horizontal-alignment: center; }
+        Label { text: "InputShare  " + root.version; font-weight: 700; horizontal-alignment: center; }
         AboutSlint {}
     }
 }
@@ -134,7 +137,7 @@ export component About inherits Window {
 export component App inherits Window {
     title: "InputShare";
     icon: @image-url("../../../assets/inputshare.svg");
-    default-font-family: "Inter";
+    default-font-family: "Overpass Nerd Font Propo";
     default-font-size: 14px;
     background: Theme.page;
     preferred-width: 936px;
@@ -186,7 +189,7 @@ export component App inherits Window {
                 padding-right: 26px;
                 spacing: 12px;
                 Image { source: @image-url("../../../assets/inputshare.svg"); width: 34px; height: 34px; y: (parent.height - self.height) / 2; }
-                Label { text: "InputShare"; font-weight: 750; font-size: 21px; horizontal-stretch: 0; }
+                Label { text: "InputShare"; font-weight: 700; font-size: 21px; horizontal-stretch: 0; }
                 Rectangle { width: 6px; height: 6px; y: (parent.height - self.height) / 2; border-radius: 3px;
                     background: root.connected ? Theme.green : Theme.muted; }
                 Muted { text: root.idle ? "Local" : root.phase; color: root.connected ? Theme.green : Theme.muted; }
@@ -263,11 +266,11 @@ export component App inherits Window {
                         padding-top: 10px; padding-bottom: 12px; spacing: 6px;
                         HorizontalLayout {
                             Muted { text: "This computer"; width: 128px; }
-                            Text { text: root.my-pin; font-size: 14px; color: Theme.ink; }
+                            Text { text: root.my-pin; font-family: "OverpassM Nerd Font Mono"; font-size: 13px; color: Theme.ink; }
                         }
                         HorizontalLayout {
                             Muted { text: "Other computer"; width: 128px; }
-                            Text { text: root.peer-pin; font-size: 14px; color: Theme.ink; }
+                            Text { text: root.peer-pin; font-family: "OverpassM Nerd Font Mono"; font-size: 13px; color: Theme.ink; }
                         }
                         HorizontalLayout {
                             Muted { text: "Check that both fingerprints match the other screen."; }
@@ -310,7 +313,7 @@ export component App inherits Window {
             HorizontalLayout {
                 height: 38px;
                 spacing: 10px;
-                Label { text: "Peripherals"; font-size: 18px; font-weight: 650; horizontal-stretch: 0; }
+                Label { text: "Peripherals"; font-size: 18px; font-weight: 700; horizontal-stretch: 0; }
                 Muted { text: root.devices.length + (root.devices.length == 1 ? " device" : " devices"); }
                 if root.connected && root.extras == 0 : Muted { text: "Both computers can change targets"; horizontal-alignment: right; }
                 if root.extras > 0 : KeyButton {
@@ -352,7 +355,7 @@ export component App inherits Window {
                                         spacing: 8px;
                                         height: 20px;
                                         Label { text: item.kind; font-weight: 600; horizontal-stretch: 0; }
-                                        Muted { text: item.id; font-size: 11px; }
+                                        Muted { text: item.id; font-family: "OverpassM Nerd Font Mono"; font-size: 11px; }
                                     }
                                     Muted { text: item.bus + "  ·  " + item.name; height: 18px; }
                                 }
@@ -394,7 +397,7 @@ export component App inherits Window {
                 padding-left: 26px; padding-right: 26px; spacing: 10px;
                 Image { source: @image-url("../../../assets/icons/lock-keyhole.svg"); colorize: Theme.muted; width: 16px; height: 16px; y: (parent.height - self.height) / 2; }
                 Muted { text: "Emergency stop"; horizontal-stretch: 0; }
-                Label { text: "Ctrl + Alt + Esc"; font-size: 13px; font-weight: 650; }
+                Label { text: "Ctrl + Alt + Esc"; font-family: "OverpassM Nerd Font Mono"; font-size: 13px; font-weight: 400; }
                 KeyButton { y: (parent.height - self.height) / 2; text: "Quit and release"; clicked => { root.action("quit", ""); } }
             }
         }

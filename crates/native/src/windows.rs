@@ -1,22 +1,26 @@
 use inputshare_core::{
-    Access, Bus, Button, DeviceId, DeviceKind, Input, display_name, valid_report,
+    Access, Bus, Button, DeviceId, DeviceKind, Input, MAX_REPORT, display_name, valid_report,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::c_void;
+use std::ffi::{CString, c_char, c_void};
 use std::io;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Interface {
     token: [u8; 640],
     name: [u8; 256],
+    instance_id: [u8; 512],
     kind: u32,
     bus: u32,
     boot_kind: u32,
     internal_usb: u32,
+    driver_available: u32,
 }
 
 impl Default for Interface {
@@ -24,10 +28,12 @@ impl Default for Interface {
         Self {
             token: [0; 640],
             name: [0; 256],
+            instance_id: [0; 512],
             kind: 0,
             bus: 0,
             boot_kind: 0,
             internal_usb: 0,
+            driver_available: 0,
         }
     }
 }
@@ -41,9 +47,10 @@ impl Interface {
         (1..=3).contains(&self.kind)
             && self.boot_kind <= 2
             && self.internal_usb <= 1
+            && self.driver_available <= 1
             && self.bus <= 3
             && !bytes(&self.token).is_empty()
-            && [&self.token[..], &self.name]
+            && [&self.token[..], &self.name, &self.instance_id]
                 .iter()
                 .all(|field| field.contains(&0) && std::str::from_utf8(bytes(field)).is_ok())
     }
@@ -89,7 +96,7 @@ impl Node {
     }
 }
 
-fn group(interfaces: &[Interface]) -> Vec<Node> {
+fn group(interfaces: &[Interface], unlocked: bool) -> Vec<Node> {
     let mut groups: BTreeMap<&[u8], BTreeMap<u32, &Interface>> = BTreeMap::new();
     for interface in interfaces {
         let kinds = groups.entry(bytes(&interface.token)).or_default();
@@ -116,7 +123,15 @@ fn group(interfaces: &[Interface]) -> Vec<Node> {
             }
             let mut node = Node {
                 interface: *interface,
-                access: Access::Unsupported,
+                access: if interface.driver_available != 0 {
+                    if unlocked {
+                        Access::Available
+                    } else {
+                        Access::Restricted
+                    }
+                } else {
+                    Access::Unsupported
+                },
             };
             // A receiver can advertise both boot protocols even with every
             // wireless device switched off. Keep these interfaces inspectable.
@@ -175,6 +190,35 @@ unsafe extern "C" {
     fn isw_output_scroll(output: Handle, x: i32, y: i32) -> u32;
     fn isw_output_close(output: Handle);
     fn isw_supervise() -> u32;
+    fn isw_scancode_to_usage(make_code: u32, flags: u32) -> u32;
+    fn isw_capture_open(
+        instance_id: *const c_char,
+        kind: u32,
+        lease_ms: u32,
+        out: *mut Handle,
+    ) -> u32;
+    fn isw_capture_renew(capture: Handle, lease_ms: u32) -> u32;
+    fn isw_capture_read(
+        capture: Handle,
+        events: *mut KernelEvent,
+        capacity: u32,
+        count: *mut u32,
+        flags: *mut u32,
+    ) -> u32;
+    fn isw_capture_cancel(capture: Handle);
+    fn isw_capture_close(capture: Handle);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KernelEvent {
+    kind: u32,
+    flags: u16,
+    code: u16,
+    button_flags: u16,
+    button_data: u16,
+    dx: i32,
+    dy: i32,
 }
 
 fn check(error: u32) -> io::Result<()> {
@@ -220,7 +264,7 @@ owned_handle!(Session, isw_session_close);
 owned_handle!(Monitor, isw_monitor_close);
 owned_handle!(Writer, isw_output_close);
 
-pub fn enumerate(_session: Option<&Session>) -> io::Result<Vec<Node>> {
+pub fn enumerate(session: Option<&Session>) -> io::Result<Vec<Node>> {
     let mut capacity = 64;
     loop {
         let mut nodes = vec![Interface::default(); capacity];
@@ -239,7 +283,7 @@ pub fn enumerate(_session: Option<&Session>) -> io::Result<Vec<Node>> {
         if nodes.iter().any(|node| !node.valid()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        return Ok(group(&nodes));
+        return Ok(group(&nodes, session.is_some()));
     }
 }
 
@@ -293,23 +337,215 @@ impl Monitor {
     }
 }
 
+const FILTER_MAX_EVENTS: usize = 64;
+const FILTER_BATCH_EMERGENCY: u32 = 0x0001;
+const FILTER_BATCH_EXPIRED: u32 = 0x0002;
+const FILTER_BATCH_OVERFLOW: u32 = 0x0004;
+const DEFAULT_CAPTURE_LEASE_MS: u32 = 1000;
+
+#[derive(Clone)]
+struct RawCapture(NonNull<c_void>);
+
+// The capture handle is strictly partitioned across two threads:
+// the reader thread invokes isw_capture_read (using read_event), while the
+// owning helper thread invokes isw_capture_renew and isw_capture_cancel.
+// Drop cancels and joins the reader thread before calling isw_capture_close.
+unsafe impl Send for RawCapture {}
+unsafe impl Sync for RawCapture {}
+
 pub struct Capture {
-    _private: (),
+    raw: Arc<RawCapture>,
+    kind: DeviceKind,
+    reader: Option<JoinHandle<()>>,
 }
 
-fn capture_unsupported() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Windows per-device exclusive capture requires a signed kernel filter",
-    )
+fn push_mouse_motion(out: &mut Vec<Input>, mut dx: i32, mut dy: i32) {
+    while dx != 0 || dy != 0 {
+        let sx = dx.clamp(-32767, 32767);
+        let sy = dy.clamp(-32767, 32767);
+        out.push(Input::Motion { x: sx, y: sy });
+        dx -= sx;
+        dy -= sy;
+    }
+}
+
+fn decode_kernel_events(kind: DeviceKind, events: &[KernelEvent]) -> io::Result<Vec<Input>> {
+    let mut out = Vec::with_capacity(events.len());
+    for &ev in events {
+        match (kind, ev.kind) {
+            (DeviceKind::Keyboard, 1) => {
+                let usage =
+                    unsafe { isw_scancode_to_usage(u32::from(ev.code), u32::from(ev.flags)) };
+                if usage != 0 {
+                    let down = (ev.flags & 1) == 0;
+                    out.push(Input::Key {
+                        usage: usage as u16,
+                        down,
+                    });
+                }
+            }
+            (DeviceKind::Mouse, 2) => {
+                if (ev.flags & 1) != 0 {
+                    // Skip absolute-coordinate pointer frames.
+                    continue;
+                }
+                push_mouse_motion(&mut out, ev.dx, ev.dy);
+                const BUTTON_FLAGS: [(u16, Button, bool); 10] = [
+                    (0x0001, Button::Left, true),
+                    (0x0002, Button::Left, false),
+                    (0x0004, Button::Right, true),
+                    (0x0008, Button::Right, false),
+                    (0x0010, Button::Middle, true),
+                    (0x0020, Button::Middle, false),
+                    (0x0040, Button::Back, true),
+                    (0x0080, Button::Back, false),
+                    (0x0100, Button::Forward, true),
+                    (0x0200, Button::Forward, false),
+                ];
+                for &(mask, button, down) in &BUTTON_FLAGS {
+                    if (ev.button_flags & mask) != 0 {
+                        out.push(Input::Button { button, down });
+                    }
+                }
+                if (ev.button_flags & 0x0400) != 0 {
+                    let delta = i32::from(ev.button_data as i16).clamp(-32767, 32767);
+                    if delta != 0 {
+                        out.push(Input::Scroll { x: 0, y: delta });
+                    }
+                }
+                if (ev.button_flags & 0x0800) != 0 {
+                    let delta = i32::from(ev.button_data as i16).clamp(-32767, 32767);
+                    if delta != 0 {
+                        out.push(Input::Scroll { x: delta, y: 0 });
+                    }
+                }
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+    Ok(out)
 }
 
 impl Capture {
-    pub fn open(_node: &Node) -> io::Result<Self> {
-        Err(capture_unsupported())
+    pub fn open(node: &Node) -> io::Result<Self> {
+        if node.access() != Access::Available || node.interface.driver_available == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows per-device exclusive capture requires the InputShare filter driver",
+            ));
+        }
+        let kind = match node.kind() {
+            DeviceKind::Keyboard => 1,
+            DeviceKind::Mouse => 2,
+            DeviceKind::Trackpad => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Trackpad exclusive capture is unavailable on Windows",
+                ));
+            }
+        };
+        let id = CString::new(bytes(&node.interface.instance_id))
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let raw = open_handle(|out| unsafe {
+            isw_capture_open(id.as_ptr(), kind, DEFAULT_CAPTURE_LEASE_MS, out)
+        })
+        .map_err(|e| match e.raw_os_error() {
+            Some(2) => io::Error::new(
+                io::ErrorKind::Unsupported,
+                "InputShare filter driver is not loaded",
+            ),
+            Some(170) => io::Error::new(io::ErrorKind::ResourceBusy, "Device is busy"),
+            _ => e,
+        })?;
+        Ok(Self {
+            raw: Arc::new(RawCapture(raw)),
+            kind: node.kind(),
+            reader: None,
+        })
     }
-    pub fn read(&mut self, _report: impl FnMut(Vec<Input>) -> io::Result<()>) -> io::Result<()> {
-        Err(capture_unsupported())
+
+    pub fn renew(&self, lease_ms: u32) -> io::Result<()> {
+        check(unsafe { isw_capture_renew(self.raw.0.as_ptr(), lease_ms) })
+    }
+
+    pub fn start_reader(
+        &mut self,
+        mut emit: impl FnMut(io::Result<Vec<Input>>) -> bool + Send + 'static,
+    ) {
+        if self.reader.is_some() {
+            return;
+        }
+        let raw = Arc::clone(&self.raw);
+        let kind = self.kind;
+        self.reader = Some(std::thread::spawn(move || {
+            let mut events = [KernelEvent::default(); FILTER_MAX_EVENTS];
+            loop {
+                let mut count = 0u32;
+                let mut flags = 0u32;
+                let err = unsafe {
+                    isw_capture_read(
+                        raw.0.as_ptr(),
+                        events.as_mut_ptr(),
+                        events.len() as u32,
+                        &mut count,
+                        &mut flags,
+                    )
+                };
+                if err != 0 {
+                    let e = io::Error::from_raw_os_error(err as i32);
+                    let _ = emit(Err(e));
+                    break;
+                }
+                let n = count as usize;
+                if n > events.len() {
+                    let _ = emit(Err(io::ErrorKind::InvalidData.into()));
+                    break;
+                }
+                if n > 0 {
+                    match decode_kernel_events(kind, &events[..n]) {
+                        Ok(inputs) => {
+                            for chunk in inputs.chunks(MAX_REPORT) {
+                                if !emit(Ok(chunk.to_vec())) {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = emit(Err(e));
+                            break;
+                        }
+                    }
+                }
+                if (flags & FILTER_BATCH_EMERGENCY) != 0 {
+                    let _ = emit(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Emergency stop",
+                    )));
+                    break;
+                }
+                if (flags & FILTER_BATCH_EXPIRED) != 0 {
+                    let _ = emit(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Capture lease expired",
+                    )));
+                    break;
+                }
+                if (flags & FILTER_BATCH_OVERFLOW) != 0 {
+                    let _ = emit(Err(io::Error::other("Input capture buffer overflowed")));
+                    break;
+                }
+            }
+        }));
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        unsafe { isw_capture_cancel(self.raw.0.as_ptr()) };
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        unsafe { isw_capture_close(self.raw.0.as_ptr()) };
     }
 }
 
@@ -496,12 +732,15 @@ mod tests {
 
     #[test]
     fn abi_and_snapshot_validation() {
-        assert_eq!(std::mem::size_of::<Interface>(), 912);
+        assert_eq!(std::mem::size_of::<Interface>(), 1428);
         assert_eq!(std::mem::align_of::<Interface>(), 4);
-        assert_eq!(std::mem::offset_of!(Interface, kind), 896);
-        assert_eq!(std::mem::offset_of!(Interface, bus), 900);
-        assert_eq!(std::mem::offset_of!(Interface, boot_kind), 904);
-        assert_eq!(std::mem::offset_of!(Interface, internal_usb), 908);
+        assert_eq!(std::mem::offset_of!(Interface, instance_id), 896);
+        assert_eq!(std::mem::offset_of!(Interface, kind), 1408);
+        assert_eq!(std::mem::offset_of!(Interface, bus), 1412);
+        assert_eq!(std::mem::offset_of!(Interface, boot_kind), 1416);
+        assert_eq!(std::mem::offset_of!(Interface, internal_usb), 1420);
+        assert_eq!(std::mem::offset_of!(Interface, driver_available), 1424);
+        assert_eq!(std::mem::size_of::<KernelEvent>(), 20);
         let mut node = Interface::default();
         assert!(!node.valid());
         node.kind = 1;
@@ -509,6 +748,11 @@ mod tests {
         assert!(node.valid());
         node.kind = 4;
         assert!(!node.valid());
+        node.driver_available = 2;
+        node.kind = 1;
+        assert!(!node.valid());
+        node.driver_available = 1;
+        assert!(node.valid());
         node.kind = 2;
         node.token.fill(b'x');
         assert!(!node.valid());
@@ -547,7 +791,7 @@ mod tests {
             interface(6, 2, 2),
         ];
         for _ in 0..2 {
-            let rows = group(&devices);
+            let rows = group(&devices, false);
             let physical: Vec<_> = rows
                 .iter()
                 .filter(|n| n.access() == Access::Unsupported)
@@ -577,9 +821,13 @@ mod tests {
         let mut internal = interface(1, 1, 1);
         internal.bus = 1;
         internal.internal_usb = 1;
-        let devices = group(&[internal, interface(2, 2, 2), interface(3, 2, 2)]);
+        let devices = group(&[internal, interface(2, 2, 2), interface(3, 2, 2)], false);
         assert_eq!(devices.len(), 3);
         assert!(devices.iter().all(|n| n.access() == Access::Unsupported));
+        let mut with_driver = interface(4, 2, 2);
+        with_driver.driver_available = 1;
+        assert_eq!(group(&[with_driver], false)[0].access(), Access::Restricted);
+        assert_eq!(group(&[with_driver], true)[0].access(), Access::Available);
     }
 
     #[test]
@@ -739,8 +987,145 @@ mod tests {
             DeviceKind::Keyboard
         ));
         assert!(
-            matches!(Capture::open(&group(&[interface(1, 1, 1)])[0]), Err(error) if error.kind() == io::ErrorKind::Unsupported)
+            matches!(Capture::open(&group(&[interface(1, 1, 1)], false)[0]), Err(error) if error.kind() == io::ErrorKind::Unsupported)
         );
+    }
+
+    #[test]
+    fn kernel_events_decode_to_portable_input() {
+        let keys = [
+            KernelEvent {
+                kind: 1,
+                flags: 0,
+                code: 0x1e,
+                ..Default::default()
+            },
+            KernelEvent {
+                kind: 1,
+                flags: 1,
+                code: 0x1e,
+                ..Default::default()
+            },
+            KernelEvent {
+                kind: 1,
+                flags: 2,
+                code: 0x1d,
+                ..Default::default()
+            },
+            KernelEvent {
+                kind: 1,
+                flags: 2,
+                code: 0x2a,
+                ..Default::default()
+            },
+            KernelEvent {
+                kind: 1,
+                flags: 4,
+                code: 0x1d,
+                ..Default::default()
+            },
+            KernelEvent {
+                kind: 1,
+                flags: 4,
+                code: 0x45,
+                ..Default::default()
+            },
+            KernelEvent {
+                kind: 1,
+                flags: 2,
+                code: 0x37,
+                ..Default::default()
+            },
+        ];
+        let decoded = decode_kernel_events(DeviceKind::Keyboard, &keys).unwrap();
+        assert!(
+            decoded
+                == [
+                    Input::Key {
+                        usage: 4,
+                        down: true
+                    },
+                    Input::Key {
+                        usage: 4,
+                        down: false
+                    },
+                    Input::Key {
+                        usage: 228,
+                        down: true
+                    },
+                    Input::Key {
+                        usage: 72,
+                        down: true
+                    },
+                    Input::Key {
+                        usage: 70,
+                        down: true
+                    },
+                ]
+        );
+        assert!(valid_report(&decoded, DeviceKind::Keyboard));
+
+        let mouse = [
+            KernelEvent {
+                kind: 2,
+                flags: 0,
+                button_flags: 0x0001 | 0x0400,
+                button_data: 120,
+                dx: 5,
+                dy: -3,
+                ..Default::default()
+            },
+            KernelEvent {
+                kind: 2,
+                flags: 1,
+                dx: 100,
+                dy: 200,
+                ..Default::default()
+            },
+            KernelEvent {
+                kind: 2,
+                flags: 0,
+                button_flags: 0x0100 | 0x0800,
+                button_data: (-120i16) as u16,
+                dx: 0,
+                dy: 0,
+                ..Default::default()
+            },
+            KernelEvent {
+                kind: 2,
+                flags: 0,
+                button_flags: 0x0002,
+                button_data: 0,
+                dx: 40000,
+                dy: 0,
+                ..Default::default()
+            },
+        ];
+        let decoded = decode_kernel_events(DeviceKind::Mouse, &mouse).unwrap();
+        assert!(
+            decoded
+                == [
+                    Input::Motion { x: 5, y: -3 },
+                    Input::Button {
+                        button: Button::Left,
+                        down: true
+                    },
+                    Input::Scroll { x: 0, y: 120 },
+                    Input::Button {
+                        button: Button::Forward,
+                        down: true
+                    },
+                    Input::Scroll { x: -120, y: 0 },
+                    Input::Motion { x: 32767, y: 0 },
+                    Input::Motion { x: 7233, y: 0 },
+                    Input::Button {
+                        button: Button::Left,
+                        down: false
+                    },
+                ]
+        );
+        assert!(valid_report(&decoded, DeviceKind::Mouse));
+        assert!(decode_kernel_events(DeviceKind::Mouse, &keys[..1]).is_err());
     }
 
     #[test]

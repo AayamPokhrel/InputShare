@@ -32,7 +32,7 @@ install:
 	install -Dm644 packaging/linux/inputshare.desktop "$(SHARE)/applications/inputshare.desktop"
 	install -Dm644 assets/inputshare.svg "$(SHARE)/icons/hicolor/scalable/apps/inputshare.svg"
 	install -m644 LICENSE "$(SHARE)/licenses/inputshare/LICENSE"
-	install -m644 assets/fonts/OFL.txt "$(SHARE)/licenses/inputshare/Inter"
+	install -m644 assets/fonts/OFL.txt "$(SHARE)/licenses/inputshare/Overpass"
 	install -m644 assets/icons/LICENSE "$(SHARE)/licenses/inputshare/Lucide"
 	sed 's|@PREFIX@|$(PREFIX)|g' packaging/linux/inputshare-agent.service.in > "$(UNITDIR)/inputshare-agent.service"
 
@@ -40,5 +40,5 @@ uninstall:
 	rm -f $(addprefix $(BINDIR)/,$(BINS))
 	rm -f "$(SHARE)/applications/inputshare.desktop" "$(SHARE)/icons/hicolor/scalable/apps/inputshare.svg"
 	rm -f "$(UNITDIR)/inputshare-agent.service"
-	rm -f $(addprefix $(SHARE)/licenses/inputshare/,LICENSE Inter Lucide)
+	rm -f $(addprefix $(SHARE)/licenses/inputshare/,LICENSE Overpass Lucide)
 	rmdir --ignore-fail-on-non-empty "$(SHARE)/licenses/inputshare"

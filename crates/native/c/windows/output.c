@@ -1,47 +1,15 @@
 #include "inputshare_windows.h"
 #include <stdlib.h>
 
-// USB keyboard-page usages -> Windows set-1 scans. Bit 8 is E0; bit 9
-// selects a virtual-key-only packet (Pause cannot be expressed as an E1
-// KEYEVENTF_SCANCODE packet). No layout-dependent character translation.
-static const uint16_t key_codes[232] = {
-    [4]=0x1e, [5]=0x30, [6]=0x2e, [7]=0x20, [8]=0x12, [9]=0x21,
-    [10]=0x22, [11]=0x23, [12]=0x17, [13]=0x24, [14]=0x25, [15]=0x26,
-    [16]=0x32, [17]=0x31, [18]=0x18, [19]=0x19, [20]=0x10, [21]=0x13,
-    [22]=0x1f, [23]=0x14, [24]=0x16, [25]=0x2f, [26]=0x11, [27]=0x2d,
-    [28]=0x15, [29]=0x2c, [30]=0x02, [31]=0x03, [32]=0x04, [33]=0x05,
-    [34]=0x06, [35]=0x07, [36]=0x08, [37]=0x09, [38]=0x0a, [39]=0x0b,
-    [40]=0x1c, [41]=0x01, [42]=0x0e, [43]=0x0f, [44]=0x39,
-    [45]=0x0c, [46]=0x0d, [47]=0x1a, [48]=0x1b, [49]=0x2b, [50]=0x2b,
-    [51]=0x27, [52]=0x28, [53]=0x29, [54]=0x33, [55]=0x34, [56]=0x35,
-    [57]=0x3a, [58]=0x3b, [59]=0x3c, [60]=0x3d, [61]=0x3e, [62]=0x3f,
-    [63]=0x40, [64]=0x41, [65]=0x42, [66]=0x43, [67]=0x44, [68]=0x57,
-    [69]=0x58, [70]=0x137, [71]=0x46, [72]=ISW_VIRTUAL | VK_PAUSE,
-    [73]=0x152, [74]=0x147, [75]=0x149, [76]=0x153, [77]=0x14f,
-    [78]=0x151, [79]=0x14d, [80]=0x14b, [81]=0x150, [82]=0x148,
-    [83]=0x145, [84]=0x135, [85]=0x37, [86]=0x4a, [87]=0x4e, [88]=0x11c,
-    [89]=0x4f, [90]=0x50, [91]=0x51, [92]=0x4b, [93]=0x4c, [94]=0x4d,
-    [95]=0x47, [96]=0x48, [97]=0x49, [98]=0x52, [99]=0x53, [100]=0x56,
-    [101]=0x15d, [103]=0x59,
-    [104]=0x64, [105]=0x65, [106]=0x66, [107]=0x67, [108]=0x68,
-    [109]=0x69, [110]=0x6a, [111]=0x6b, [112]=0x6c, [113]=0x6d,
-    [114]=0x6e, [115]=0x76, [133]=0x7e,
-    [135]=0x73, [136]=0x70, [137]=0x7d, [138]=0x79, [139]=0x7b, [140]=0x7e,
-    [144]=ISW_VIRTUAL | VK_HANGUL, [145]=ISW_VIRTUAL | VK_HANJA,
-    [146]=0x78, [147]=0x77, [148]=0x29,
-    [224]=0x1d, [225]=0x2a, [226]=0x38, [227]=0x15b,
-    [228]=0x11d, [229]=0x36, [230]=0x138, [231]=0x15c
-};
-
 uint32_t isw_key_code(uint32_t usage) {
-    return usage < sizeof key_codes / sizeof key_codes[0] ? key_codes[usage] : 0;
+    return usage < sizeof isw_key_codes / sizeof isw_key_codes[0] ? isw_key_codes[usage] : 0;
 }
 
 DWORD isw_describe_key(uint32_t code, isw_key_description *description) {
     if (!description || !code || code >= ISW_KEY_SLOTS) return ERROR_INVALID_PARAMETER;
     int valid = 0;
-    for (unsigned i = 0; i < sizeof key_codes / sizeof key_codes[0]; ++i)
-        if (key_codes[i] == code) { valid = 1; break; }
+    for (unsigned i = 0; i < sizeof isw_key_codes / sizeof isw_key_codes[0]; ++i)
+        if (isw_key_codes[i] == code) { valid = 1; break; }
     if (!valid) return ERROR_NOT_SUPPORTED;
     description->scan = code & ISW_VIRTUAL ? 0 : code & 0xff;
     description->virtual_key = code & ISW_VIRTUAL ? code & 0xff : 0;

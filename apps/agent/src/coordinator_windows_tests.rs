@@ -38,6 +38,50 @@ async fn unsupported_keyboard_allows_recovery_but_not_sharing() -> Result<()> {
 }
 
 #[tokio::test]
+async fn driver_backed_windows_device_can_unlock_and_share() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (worker, _commands, _events) = Worker::simulated();
+    let mut agent = Agent::new(
+        Store::at(root.path().join("sender"))?,
+        worker,
+        "Windows".into(),
+    );
+    let locked_mouse = Device {
+        id: 10,
+        kind: DeviceKind::Mouse,
+        name: "USB Mouse".into(),
+        bus: Bus::Usb,
+        access: Access::Restricted,
+    };
+    agent.event(Event::Inventory(vec![
+        keyboard(Access::Restricted),
+        locked_mouse,
+    ]))?;
+    assert_eq!(agent.state, State::Idle);
+    assert!(agent.notice.is_empty());
+
+    agent.state = State::Unlocking;
+    let available_mouse = Device {
+        id: 10,
+        kind: DeviceKind::Mouse,
+        name: "USB Mouse".into(),
+        bus: Bus::Usb,
+        access: Access::Available,
+    };
+    agent.event(Event::Inventory(vec![
+        keyboard(Access::Available),
+        available_mouse.clone(),
+    ]))?;
+    assert_eq!(agent.state, State::Unlocked);
+    agent.command(Command::Share(10, true)).await?;
+    assert!(
+        matches!(agent.pool.hello("Windows".into()), Control::Hello { devices, .. } if devices == [available_mouse])
+    );
+    agent.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn linux_device_can_be_prepared_and_received() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (worker, mut commands, _events) = Worker::simulated();

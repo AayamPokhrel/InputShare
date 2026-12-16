@@ -1,0 +1,44 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = 12/16/2026,0.2.0.0
+CatalogFile = inputshare_filter.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+Filter_Files = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+inputshare_filter.sys = 1
+
+[Filter_Files]
+inputshare_filter.sys
+
+[DefaultInstall.NTamd64]
+CopyFiles = Filter_Files
+
+[DefaultInstall.NTamd64.Services]
+AddService = inputshare_filter,0x00000000,InputShareFilter_Service_Inst
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+
+[DefaultUninstall.NTamd64.Services]
+DelService = inputshare_filter,0x00000200
+
+[InputShareFilter_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\inputshare_filter.sys
+
+[Strings]
+ManufacturerName = "InputShare"
+DiskName         = "InputShare Filter Driver Disk"
+ServiceDesc      = "InputShare Per-Device Input Filter Driver"

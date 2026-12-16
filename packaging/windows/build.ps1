@@ -14,19 +14,37 @@ try {
     $Version = ($Metadata.packages | Where-Object name -eq 'inputshare').version
     $Dist = Join-Path $Metadata.target_directory "windows\$Target"
     $Bin = Join-Path $Dist 'bin'
+    $DriverOut = Join-Path $Dist 'driver'
     New-Item -ItemType Directory -Path $Bin -Force | Out-Null
+    New-Item -ItemType Directory -Path $DriverOut -Force | Out-Null
+
+    $Arch = if ($Target -like 'aarch64-*') { 'arm64' } else { 'x64' }
+    $DriverBuild = Join-Path $Root 'drivers\windows\build.ps1'
+    & $DriverBuild -Arch $Arch -OutDir $DriverOut -TestSign
+    if ($LASTEXITCODE -ne 0) { throw 'Driver build failed' }
+    foreach ($Extra in 'inputshare_filter.obj', 'inputshare_filter.pdb') {
+        Remove-Item (Join-Path $DriverOut $Extra) -Force -ErrorAction SilentlyContinue
+    }
+
     $Programs = foreach ($Name in 'inputshare', 'inputshare-agent', 'inputshare-helper', 'inputshare-desktop') {
         Copy-Item -LiteralPath (Join-Path $Metadata.target_directory "$Target\release\$Name.exe") -Destination $Bin -Force -PassThru
     }
-    $Arch = if ($Target -like 'aarch64-*') { 'arm64' } else { 'x64' }
     $Licenses = @(
         Copy-Item LICENSE (Join-Path $Dist 'LICENSE') -Force -PassThru
-        Copy-Item assets\fonts\OFL.txt (Join-Path $Dist 'Inter-LICENSE') -Force -PassThru
+        Copy-Item assets\fonts\OFL.txt (Join-Path $Dist 'Overpass-LICENSE') -Force -PassThru
         Copy-Item assets\icons\LICENSE (Join-Path $Dist 'Lucide-LICENSE') -Force -PassThru
     )
+    $PortableStage = Join-Path $Dist 'portable-stage'
+    if (Test-Path $PortableStage) { Remove-Item $PortableStage -Recurse -Force }
+    New-Item -ItemType Directory -Path $PortableStage | Out-Null
+    Copy-Item ($Programs + $Licenses).FullName -Destination $PortableStage -Force
+    Copy-Item $DriverOut -Destination (Join-Path $PortableStage 'driver') -Recurse -Force
     $Portable = Join-Path $Dist "InputShare-$Version-$Arch-portable.zip"
-    Compress-Archive -LiteralPath ($Programs + $Licenses).FullName -DestinationPath $Portable -Force
+    if (Test-Path $Portable) { Remove-Item $Portable -Force }
+    Compress-Archive -Path "$PortableStage\*" -DestinationPath $Portable -Force
+    Remove-Item $PortableStage -Recurse -Force
     Write-Output $Portable
+
     $Compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
     if (-not $Compiler) {
         $Candidates = @(
@@ -36,7 +54,7 @@ try {
         $Compiler = $Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     }
     if (-not $Compiler) { throw 'Inno Setup 6 is required to build the installer' }
-    & $Compiler "/DProductVersion=$Version" "/DBuildDir=$Bin" "/DDistDir=$Dist" "/DTargetArch=$Arch" packaging\windows\inputshare.iss
+    & $Compiler "/DProductVersion=$Version" "/DBuildDir=$Bin" "/DDriverDir=$DriverOut" "/DDistDir=$Dist" "/DTargetArch=$Arch" packaging\windows\inputshare.iss
     if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
     Write-Output (Join-Path $Dist "InputShare-$Version-$Arch-setup.exe")
 } finally {

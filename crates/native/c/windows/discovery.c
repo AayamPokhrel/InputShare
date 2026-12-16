@@ -1,4 +1,5 @@
 #include "inputshare_windows.h"
+#include "inputshare_filter.h"
 #include <initguid.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
@@ -14,7 +15,7 @@
 #include <wchar.h>
 #include <wctype.h>
 
-_Static_assert(sizeof(isw_device) == 912, "Discovery ABI mismatch");
+_Static_assert(sizeof(isw_device) == 1428, "Discovery ABI mismatch");
 
 // Raw Input names are joined to present PnP interfaces. Raw Input alone misses
 // precision touchpads (including devices represented by a zero raw handle).
@@ -220,6 +221,8 @@ static int describe(const WCHAR *path, DEVINST leaf, uint32_t kind, isw_device *
     WCHAR id[MAX_DEVICE_ID_LEN];
     WCHAR name[1024] = L"", value[1024];
     if (virtual_device(path)) return 0;
+    if (CM_Get_Device_IDW(leaf, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS ||
+        !utf8(out->instance_id, sizeof out->instance_id, id)) return 0;
     DEVINST dev = leaf;
     int name_score = 0;
     for (unsigned depth = 0; depth < 32; ++depth) {
@@ -317,6 +320,39 @@ static DWORD interfaces(const GUID *guid, uint32_t class_kind, const raw_device 
     return error;
 }
 
+static void mark_driver_devices(isw_device *nodes, uint32_t count) {
+    if (!count) return;
+    HANDLE handle = CreateFileW(INPUTSHARE_FILTER_DOS_NAME, GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return;
+    INPUTSHARE_FILTER_LIST *list = calloc(1, sizeof *list);
+    if (list) {
+        DWORD bytes = 0;
+        if (DeviceIoControl(handle, IOCTL_INPUTSHARE_LIST_DEVICES, NULL, 0,
+                            list, sizeof *list, &bytes, NULL) &&
+            bytes >= sizeof(UINT32) * 2 &&
+            list->version == INPUTSHARE_FILTER_VERSION) {
+            uint32_t n = list->count;
+            if (n > INPUTSHARE_FILTER_MAX_DEVS) n = INPUTSHARE_FILTER_MAX_DEVS;
+            for (uint32_t i = 0; i < count; ++i) {
+                if (nodes[i].kind != IS_KEYBOARD && nodes[i].kind != IS_MOUSE) continue;
+                WCHAR wide[INPUTSHARE_FILTER_MAX_ID] = {0};
+                if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, nodes[i].instance_id, -1,
+                                         wide, INPUTSHARE_FILTER_MAX_ID)) continue;
+                for (uint32_t j = 0; j < n; ++j) {
+                    if (list->devices[j].kind == nodes[i].kind &&
+                        !_wcsicmp(wide, list->devices[j].instance_id)) {
+                        nodes[i].driver_available = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        free(list);
+    }
+    CloseHandle(handle);
+}
+
 DWORD isw_enumerate(isw_device *nodes, uint32_t capacity, uint32_t *count) {
     if (!nodes || !count || !capacity) return ERROR_INVALID_PARAMETER;
     *count = 0;
@@ -331,6 +367,7 @@ DWORD isw_enumerate(isw_device *nodes, uint32_t capacity, uint32_t *count) {
                                    raw, raw_count, nodes, capacity, count);
     if (!error) error = interfaces(&GUID_DEVINTERFACE_MOUSE, IS_MOUSE,
                                    raw, raw_count, nodes, capacity, count);
+    if (!error) mark_driver_devices(nodes, *count);
     for (UINT i = 0; i < raw_count; ++i) free(raw[i].path);
     free(raw);
     return error;

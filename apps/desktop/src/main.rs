@@ -94,6 +94,9 @@ fn render(app: &App, state: &Snapshot) {
     app.set_peer_name(peer.into());
     app.set_my_pin(formatted(&state.identity));
     app.set_peer_pin(formatted(state.candidate.as_deref().unwrap_or("")));
+    app.set_receive_only(!state.rows.iter().any(|r| {
+        r.host == Side::Local && matches!(r.device.access, Access::Available | Access::Restricted)
+    }));
     app.set_paired(state.paired.is_some());
     app.set_phase(format!("{:?}", state.state).into());
     app.set_notice(state.notice.as_str().into());
@@ -214,7 +217,7 @@ fn connect(ui: slint::Weak<App>, current: Current, mut rx: mpsc::Receiver<Comman
 
 fn main() -> Result<()> {
     let app = App::new()?;
-    app.set_receive_only(cfg!(target_os = "windows"));
+    app.set_receive_only(false);
     let about = About::new()?;
     about.set_version(env!("CARGO_PKG_VERSION").into());
     app.on_about(move || {
@@ -385,5 +388,18 @@ mod tests {
     fn invalid_pairing_address_is_rejected() {
         assert!(command(&Snapshot::default(), "pair", "not-an-address").is_err());
         assert!(command(&Snapshot::default(), "trust", "").is_err());
+    }
+
+    #[test]
+    fn driver_backed_local_devices_enable_unlock_mode() {
+        let can_send = |rows: &[Row]| {
+            rows.iter().any(|r| {
+                r.host == Side::Local
+                    && matches!(r.device.access, Access::Available | Access::Restricted)
+            })
+        };
+        assert!(!can_send(&[row(Access::Unsupported, Side::Local)]));
+        assert!(can_send(&[row(Access::Restricted, Side::Local)]));
+        assert!(can_send(&[row(Access::Available, Side::Local)]));
     }
 }

@@ -189,10 +189,14 @@ impl Agent {
                 self.state = State::Idle;
                 self.candidate = None;
                 self.verify_until = None;
-                self.notice = if cfg!(target_os = "windows") {
-                    "Paired. Enable receiving to connect to your peer."
-                } else {
+                let can_send = self.pool.rows.iter().any(|r| {
+                    r.host == Side::Local
+                        && matches!(r.device.access, Access::Available | Access::Restricted)
+                });
+                self.notice = if !cfg!(target_os = "windows") || can_send {
                     "Paired. Unlock input to choose which devices to share."
+                } else {
+                    "Paired. Enable receiving to connect to your peer."
                 }
                 .into();
             }
@@ -337,19 +341,26 @@ impl Agent {
                         }),
                         "No accessible physical emergency keyboard for Ctrl+Alt+Esc"
                     );
+                    let has_available = devices.iter().any(|d| d.access == Access::Available);
                     self.state = State::Unlocked;
-                    self.notice = if cfg!(target_os = "windows") {
-                        "Receiving is enabled. Press Ctrl+Alt+Esc to stop sharing."
-                    } else {
+                    self.notice = if !cfg!(target_os = "windows") {
                         "Choose devices to share. Hold Ctrl+Alt+Esc to stop."
+                    } else if has_available {
+                        "Choose devices to share. Press Ctrl+Alt+Esc to stop."
+                    } else {
+                        "Receiving is enabled. Press Ctrl+Alt+Esc to stop sharing."
                     }
                     .into();
                 } else if self.state == State::Starting {
                     self.state = State::Idle;
                     #[cfg(target_os = "windows")]
-                    if self.notice.is_empty() {
+                    if self.notice.is_empty()
+                        && !devices
+                            .iter()
+                            .any(|d| matches!(d.access, Access::Available | Access::Restricted))
+                    {
                         self.notice =
-                            "Windows devices stay local. Sending requires a signed filter driver."
+                            "Windows devices stay local. Install the InputShare filter driver to send input."
                                 .into();
                     }
                 }

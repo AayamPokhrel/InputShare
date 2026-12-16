@@ -55,11 +55,14 @@ impl Devices {
         }
         #[cfg(target_os = "windows")]
         if session.is_some() {
-            // The session owns a single desktop-wide hotkey. Re-check the
-            // recovery device on every inventory change, even before arming.
+            // The session owns a single desktop-wide hotkey and captured keyboards
+            // enforce the same chord in the filter driver. Require at least one
+            // physical keyboard across driver-backed or local-only devices.
             ensure!(
-                rows.iter()
-                    .any(|d| d.kind == DeviceKind::Keyboard && d.access == Access::Unsupported),
+                rows.iter().any(|d| {
+                    d.kind == DeviceKind::Keyboard
+                        && matches!(d.access, Access::Available | Access::Unsupported)
+                }),
                 "A local physical keyboard is required for Ctrl+Alt+Esc"
             );
         }

@@ -1,8 +1,11 @@
 #ifndef ProductVersion
-  #define ProductVersion "0.1.0"
+  #define ProductVersion "0.2.0"
 #endif
 #ifndef TargetArch
   #define TargetArch "x64"
+#endif
+#ifndef DriverDir
+  #define DriverDir "target\windows\driver\x64"
 #endif
 
 [Setup]
@@ -44,8 +47,14 @@ Source: "{#BuildDir}\inputshare-agent.exe"; DestDir: "{app}"; Flags: ignoreversi
 Source: "{#BuildDir}\inputshare-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\inputshare-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}\licenses"
-Source: "assets\fonts\OFL.txt"; DestDir: "{app}\licenses"; DestName: "Inter"
+Source: "assets\fonts\OFL.txt"; DestDir: "{app}\licenses"; DestName: "Overpass"
 Source: "assets\icons\LICENSE"; DestDir: "{app}\licenses"; DestName: "Lucide"
+Source: "{#DriverDir}\inputshare_filter.sys"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "{#DriverDir}\inputshare_filter.inf"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "{#DriverDir}\inputshare_filter.cat"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "{#DriverDir}\InputShareTest.cer"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "{#DriverDir}\install.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "{#DriverDir}\uninstall.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\InputShare"; Filename: "{app}\inputshare-desktop.exe"

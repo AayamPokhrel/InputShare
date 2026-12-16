@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include "inputshare.h"
+#include "keycodes.h"
 
 // isw_* returns a Win32 error code (zero on success). No HANDLE is public.
 // Only the parent runtime's owning thread may mutate the ledger or inject.
@@ -15,8 +16,6 @@
 #define ISW_RUNNING 1
 #define ISW_REVOKED 2
 #define ISW_SHUTDOWN 3
-#define ISW_EXTENDED 0x100U
-#define ISW_VIRTUAL 0x200U
 #define ISW_EXTRA_INFO ((ULONG_PTR)0x49534852UL)
 
 typedef struct {
@@ -58,9 +57,11 @@ typedef struct {
 } isw_key_description;
 
 typedef struct {
-    char token[640], name[256];
-    uint32_t kind, bus, boot_kind, internal_usb;
+    char token[640], name[256], instance_id[512];
+    uint32_t kind, bus, boot_kind, internal_usb, driver_available;
 } isw_device;
+
+typedef struct isw_capture isw_capture;
 
 DWORD isw_enumerate(isw_device *nodes, uint32_t capacity, uint32_t *count);
 DWORD isw_monitor_open(isw_monitor **out);
@@ -88,6 +89,12 @@ DWORD isw_output_motion(isw_output *output, int32_t x, int32_t y);
 DWORD isw_output_scroll(isw_output *output, int32_t x, int32_t y);
 void isw_output_close(isw_output *output);
 DWORD isw_supervise(void);
+uint32_t isw_scancode_to_usage(uint32_t make_code, uint32_t flags);
+DWORD isw_capture_open(const char *instance_id, uint32_t kind, uint32_t lease_ms, isw_capture **out);
+DWORD isw_capture_renew(isw_capture *capture, uint32_t lease_ms);
+DWORD isw_capture_read(isw_capture *capture, void *batch, uint32_t capacity, uint32_t *count, uint32_t *flags);
+void isw_capture_cancel(isw_capture *capture);
+void isw_capture_close(isw_capture *capture);
 
 DWORD isw_window_open(isw_window *window, int hotkey, isw_runtime *runtime);
 void isw_window_close(isw_window *window);
