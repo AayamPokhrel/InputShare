@@ -7,8 +7,6 @@ $ErrorActionPreference = 'Stop'
 $Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 Push-Location $Root
 try {
-    & cargo build --workspace --locked --release --target $Target --config "target.$Target.rustflags=['-C', 'target-feature=+crt-static']"
-    if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
     $Metadata = (& cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed' }
     $Version = ($Metadata.packages | Where-Object name -eq 'inputshare').version
@@ -26,6 +24,8 @@ try {
         Remove-Item (Join-Path $DriverOut $Extra) -Force -ErrorAction SilentlyContinue
     }
 
+    & cargo build --workspace --locked --release --target $Target --config "target.$Target.rustflags=['-C', 'target-feature=+crt-static']"
+    if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
     $Programs = foreach ($Name in 'inputshare', 'inputshare-agent', 'inputshare-helper', 'inputshare-desktop') {
         Copy-Item -LiteralPath (Join-Path $Metadata.target_directory "$Target\release\$Name.exe") -Destination $Bin -Force -PassThru
     }

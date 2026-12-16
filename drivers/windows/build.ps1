@@ -31,12 +31,14 @@ if (-not (Test-Path "$Kit\Include\wdf\kmdf\$KmdfVer\wdf.h")) {
     throw "KMDF $KmdfVer headers not found under $Kit\Include\wdf\kmdf"
 }
 
-$Cl = (Get-Command cl.exe -ErrorAction SilentlyContinue).Source
-if (-not $Cl) {
-    $Cl = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x64\cl.exe' -ErrorAction SilentlyContinue |
-        Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+$Cl = $null
+$VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $VsWhere) {
+    $Cl = & $VsWhere -latest -products '*' -find "VC\Tools\MSVC\**\bin\Hostx64\$Arch\cl.exe" |
+        Sort-Object -Descending | Select-Object -First 1
 }
-if (-not $Cl) { throw 'Visual Studio 2022 cl.exe not found' }
+if (-not $Cl) { $Cl = (Get-Command cl.exe -ErrorAction SilentlyContinue).Source }
+if (-not $Cl) { throw "MSVC compiler for $Arch not found" }
 $VcBin = Split-Path $Cl
 $VcLib = [IO.Path]::GetFullPath((Join-Path $VcBin "..\..\..\lib\$Arch"))
 $Link = Join-Path $VcBin 'link.exe'
