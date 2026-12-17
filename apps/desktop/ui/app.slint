@@ -153,7 +153,7 @@ export component App inherits Window {
     in property <string> local-name;
     in property <string> custom-name;
     in property <int> appearance;
-    private property <bool> settings;
+    in-out property <bool> settings;
     private property <bool> show-manual-ip;
     private property <string> edit-name;
     private property <int> edit-appearance;
@@ -162,7 +162,15 @@ export component App inherits Window {
     callback set-reconnect(bool);
     callback edit-group();
     callback save-group(int) -> bool;
-    callback resume-input(bool, bool, bool);
+    callback resume-input(bool);
+    callback check-device(string, bool);
+    in property <bool> waiting-for-peer;
+    in property <bool> incoming-request;
+    in-out property <string> review-summary;
+    in property <string> review-detail;
+    in property <string> confirm-label;
+    in property <[Peripheral]> review-devices;
+    private property <bool> reviewing: review-summary != "";
     callback copy-text(string);
     callback dismiss-error();
     in property <string> handoff;
@@ -217,7 +225,7 @@ export component App inherits Window {
     in property <[DiscoveryItem]> pair-candidates;
     in property <[DiscoveryItem]> tailscale-peers;
     in-out property <bool> show-interfaces;
-    private property <[Peripheral]> rows: grouping ? group-rows : show-interfaces ? all-devices : devices;
+    private property <[Peripheral]> rows: reviewing ? review-devices : grouping ? group-rows : show-interfaces ? all-devices : devices;
     private property <int> extras: max(0, all-devices.length - devices.length);
     in-out property <string> address;
     private property <bool> connected: phase == "Connected";
@@ -251,6 +259,7 @@ export component App inherits Window {
                     text: root.settings ? "Back" : "Settings";
                     clicked => {
                         if (!root.settings) {
+                            root.review-summary = "";
                             root.edit-name = root.custom-name;
                             root.edit-appearance = root.appearance;
                             if (root.connected) {
@@ -400,7 +409,7 @@ export component App inherits Window {
                             name: root.peer-name;
                             live: root.authenticated || root.connected;
                             caption: root.connected ? "Sharing  ·  " + root.path-label
-                                : root.authenticated ? "Connected · Input paused  ·  " + root.path-label
+                                : root.authenticated ? root.status-label + "  ·  " + root.path-label
                                 : root.paired ? "Paired (" + root.peer-short-id + ")"
                                 : "Not paired";
                         }
@@ -502,7 +511,26 @@ export component App inherits Window {
                         }
                     }
 
-                    if root.paired && !root.verify : VerticalLayout {
+                    if root.reviewing : Rectangle {
+                        background: Theme.tint; border-radius: 9px;
+                        HorizontalLayout {
+                            padding: 12px; spacing: 10px;
+                            VerticalLayout {
+                                spacing: 3px;
+                                Label { text: "Confirm input with " + root.peer-name + "  ·  " + root.peer-short-id; font-weight: 700; color: Theme.accent; }
+                                Label { text: root.review-summary; }
+                                Muted { text: root.review-detail; wrap: word-wrap; }
+                            }
+                            KeyButton { y: (parent.height - self.height) / 2; text: "Back"; clicked => { root.review-summary = ""; } }
+                            KeyButton {
+                                y: (parent.height - self.height) / 2;
+                                text: root.confirm-label;
+                                primary: true;
+                                clicked => { root.resume-input(true); }
+                            }
+                        }
+                    }
+                    if root.paired && !root.verify && !root.reviewing : VerticalLayout {
                         spacing: 8px;
                         HorizontalLayout {
                             spacing: 8px;
@@ -516,14 +544,18 @@ export component App inherits Window {
                                 clicked => { root.action("retry", ""); }
                             }
                             if root.can-resume-input : KeyButton {
-                                text: "Resume input";
+                                text: root.waiting-for-peer ? "Review changes" : "Review input";
                                 primary: true;
-                                clicked => { root.resume-input(root.allow-receive, root.remember-login, root.allow-internet-input); }
+                                clicked => { root.resume-input(false); }
                             }
-                            if !root.authenticated && !root.connected && !root.can-start : KeyButton {
-                                text: "Approve & start";
+                            if !root.authenticated && !root.connected && !root.can-start && !root.paused : KeyButton {
+                                text: "Review input";
                                 primary: true;
-                                clicked => { root.resume-input(root.allow-receive, root.remember-login, root.allow-internet-input); }
+                                clicked => { root.resume-input(false); }
+                            }
+                            if root.incoming-request : KeyButton {
+                                text: "Decline and stop";
+                                clicked => { root.action("stop", ""); }
                             }
                             if root.can-switch-to-local : KeyButton {
                                 text: "Switch to local";
@@ -548,7 +580,7 @@ export component App inherits Window {
                             HorizontalLayout {
                                 spacing: 14px;
                                 CheckBox {
-                                    text: "Allow input from this computer (receive control)";
+                                    text: "Allow this computer to receive input from the peer";
                                     checked <=> root.allow-receive;
                                 }
                                 if root.auto-reconnect : CheckBox {
@@ -557,11 +589,14 @@ export component App inherits Window {
                                 }
                             }
                             if root.internet-scope : CheckBox {
-                                text: "Allow automatic input over Internet via Tailscale";
+                                text: "Allow input over the Internet via Tailscale";
                                 checked <=> root.allow-internet-input;
                             }
                             Muted {
-                                text: "Connecting to a peer authenticates its identity. Controlling your desktop requires your separate local approval above.";
+                                color: root.incoming-request ? Theme.accent : Theme.muted;
+                                font-weight: root.incoming-request ? 600 : 400;
+                                text: root.incoming-request || root.waiting-for-peer ? root.notice
+                                    : "Choose Share below to send devices. To receive only, allow input above. Review and confirm on both computers.";
                             }
                         }
                     }
@@ -571,13 +606,13 @@ export component App inherits Window {
             HorizontalLayout {
                 height: 34px;
                 spacing: 10px;
-                Label { text: root.grouping ? "Handoff group" : "Peripherals"; font-size: 17px; font-weight: 700; horizontal-stretch: 0; }
-                Muted { text: root.grouping ? "Include at least one shared mouse or trackpad." : root.devices.length + (root.devices.length == 1 ? " device" : " devices"); }
+                Label { text: root.reviewing ? "Devices to share" : root.grouping ? "Handoff group" : "Peripherals"; font-size: 17px; font-weight: 700; horizontal-stretch: 0; }
+                Muted { text: root.reviewing ? "Only the devices listed below will be shared." : root.grouping ? "Include at least one shared mouse or trackpad." : root.devices.length + (root.devices.length == 1 ? " device" : " devices"); }
                 if root.connected && !root.grouping : Muted {
                     text: root.saved-edge > 0 ? "Screen handoff   ·   " + root.edges[root.saved-edge] : "Set up screen handoff in Settings";
                     horizontal-alignment: right; color: root.saved-edge > 0 ? Theme.accent : Theme.muted;
                 }
-                if root.extras > 0 && !root.grouping : KeyButton {
+                if root.extras > 0 && !root.grouping && !root.reviewing : KeyButton {
                     y: (parent.height - self.height) / 2;
                     text: root.show-interfaces ? "Hide extra interfaces" : "Show extra interfaces (" + root.extras + ")";
                     clicked => { root.show-interfaces = !root.show-interfaces; }
@@ -598,7 +633,7 @@ export component App inherits Window {
                         Muted { text: root.grouping ? "In group" : ""; width: 132px; }
                     }
                     Rectangle { height: 1px; background: Theme.line; }
-                    if root.rows.length == 0 : Muted { text: root.grouping ? "Share a mouse or trackpad first, then reopen Settings." : root.phase == "Starting" ? "Finding devices…" : "No peripherals available"; horizontal-alignment: center; }
+                    if root.rows.length == 0 : Muted { text: root.reviewing ? "Receive only. All local devices stay private." : root.grouping ? "Share a mouse or trackpad first, then reopen Settings." : root.phase == "Starting" ? "Finding devices…" : "No peripherals available"; horizontal-alignment: center; }
                     if root.rows.length > 0 : ListView {
                         for item in root.rows : Rectangle {
                             height: 60px;
@@ -634,11 +669,12 @@ export component App inherits Window {
                                         text: item.selectable ? "Include" : "Unavailable";
                                         toggled => { item.selected = self.checked; }
                                     }
-                                    if !root.grouping && item.checkable : CheckBox {
+                                    if root.reviewing : Label { text: "Selected"; color: Theme.accent; }
+                                    if !root.reviewing && !root.grouping && item.checkable : CheckBox {
                                         y: (parent.height - self.height) / 2;
                                         checked: item.checked;
                                         text: "Share";
-                                        toggled => { item.checked = self.checked; }
+                                        toggled => { root.check-device(item.id, self.checked); }
                                     }
                                     if !root.grouping && !item.checkable && item.action != "" : KeyButton { y: (parent.height - self.height) / 2;
                                         width: 132px; text: item.action; enabled: item.available;
@@ -657,6 +693,8 @@ export component App inherits Window {
                     font-size: 13px;
                     color: root.error != "" ? Theme.danger : Theme.muted;
                     text: root.error != "" ? root.error
+                        : root.reviewing ? "Check the devices and permissions above before confirming."
+                        : root.incoming-request || root.waiting-for-peer ? "Stop cancels input approval on this computer."
                         : root.notice != "" ? root.notice
                         : root.connected && root.handoff != "" ? root.handoff
                         : root.connected ? "Choose a target for each shared device."

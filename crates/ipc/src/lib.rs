@@ -130,6 +130,12 @@ pub enum State {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputRequest {
+    pub device_count: usize,
+    pub allow_receive: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub state: State,
     pub name: String,
@@ -166,6 +172,7 @@ pub struct Snapshot {
     pub pair_remaining_secs: Option<u64>,
     pub settings_warning: Option<String>,
     pub capabilities: Capabilities,
+    pub input_request: Option<InputRequest>,
 }
 
 pub type Response = Result<Snapshot, String>;

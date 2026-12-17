@@ -401,10 +401,8 @@ impl Agent {
         let can_resume_input = authenticated
             && !connected
             && matches!(
-                self.resume.input_state,
-                InputState::NeedsLocalApproval
-                    | InputState::ReleaseUnconfirmed
-                    | InputState::Private
+                self.resume.pool_phase,
+                PoolPhase::Idle | PoolPhase::WaitingOffer { .. }
             );
         let can_switch_to_local = authenticated
             && matches!(self.conn.path, TransportPath::Tailscale { .. })
@@ -449,6 +447,13 @@ impl Agent {
             disconnect_cause: self.conn.last_cause,
             release_unconfirmed: self.resume.release_unconfirmed,
             needs_review: self.resume.needs_review.clone(),
+            input_request: self
+                .pending_peer_offer
+                .as_ref()
+                .map(|(_, devices, receive)| inputshare_ipc::InputRequest {
+                    device_count: devices.len(),
+                    allow_receive: *receive,
+                }),
             provider_status,
             provider_available,
             linked_overlay,
@@ -514,6 +519,7 @@ impl Agent {
         self.last_ack = 0;
         self.peer_pulse = 0;
         self.pending_peer_offer = None;
+        self.resume.withdrawn_nonce = None;
         self.pool.clear_session();
         self.resume.pool_phase = PoolPhase::Idle;
     }
@@ -535,7 +541,13 @@ impl Agent {
             self.conn.manual_override = None;
             self.conn.retry.pause();
         }
-        if cause.clears_same_login_grant() {
+        if cause.clears_same_login_grant()
+            || self
+                .resume
+                .grant
+                .as_ref()
+                .is_some_and(|g| !g.remember_for_login)
+        {
             self.resume.clear_grant();
         }
 
@@ -1154,6 +1166,19 @@ impl Agent {
                     !self.store.connection.paused,
                     "Sharing is paused. Click Start first."
                 );
+                ensure!(
+                    matches!(
+                        self.resume.pool_phase,
+                        PoolPhase::Idle | PoolPhase::WaitingOffer { .. }
+                    ),
+                    "Input is already starting or active. Stop sharing before changing permissions."
+                );
+                ensure!(
+                    self.conn.path.kind() != Some(PathKind::Tailscale)
+                        || (allow_internet_input
+                            && self.store.connection.scope == NetworkScope::LanAndInternet),
+                    "Allow input over Tailscale or switch to the local network."
+                );
                 if remember_for_login {
                     ensure!(
                         self.store.connection.auto_reconnect,
@@ -1181,6 +1206,14 @@ impl Agent {
                 )?;
                 self.resume.release_unconfirmed = false;
                 if self.link.is_some() {
+                    if let PoolPhase::WaitingOffer { local_nonce, .. } = self.resume.pool_phase {
+                        // Withdraw the old selection on the ordered control stream
+                        // before the replacement can be accepted.
+                        self.send(Control::Availability(PeerAvailability::NeedsLocalApproval))?;
+                        self.resume.withdrawn_nonce = Some(local_nonce);
+                        self.resume.pool_phase = PoolPhase::Idle;
+                        self.pool.clear_session();
+                    }
                     self.start_pool_preparation(grant, now_ms).await?;
                 } else {
                     self.notice = "Devices approved. Connecting…".into();
@@ -1264,7 +1297,8 @@ impl Agent {
                 self.worker.shutdown().await;
                 self.worker = Worker::launch(true)?;
                 self.pool = Pool::default();
-                self.resume.worker_has_access = false;
+                self.resume.worker_has_access = true;
+                self.resume.worker_inventory_ready = false;
                 self.resume.pool_phase = PoolPhase::WaitingWorker;
                 self.notice = "Waiting for local authorization".into();
             }
@@ -1283,6 +1317,10 @@ impl Agent {
                     ensure!(row.stage == Stage::Private, "Already shared");
                     let device = row.device.clone();
                     if st == State::Connected {
+                        ensure!(
+                            self.conn.peer_can_receive,
+                            "The other computer has not approved receiving input."
+                        );
                         self.send(Control::Offer(device))?;
                     }
                     self.pool.row(Side::Local, id)?.stage = Stage::Home;
@@ -1941,7 +1979,8 @@ impl Agent {
             {
                 "Connected via Tailscale. Confirm local input access over internet.".into()
             } else {
-                "Connected. Approve devices or receiving locally to enable input.".into()
+                "Approval needed here. Select Share or allow receiving, then click Review input."
+                    .into()
             };
         }
         self.state = self.derive_state();
@@ -1955,7 +1994,25 @@ impl Agent {
         if grant.send_devices.is_empty() && grant.allow_receive {
             return self.send_pool_offer(Vec::new(), true);
         }
-        match match_approved_devices(&grant.send_devices, &entries, 0, SETTLING_WINDOW_MS) {
+        let result = if grant.remember_for_login {
+            match_approved_devices(&grant.send_devices, &entries, 0, SETTLING_WINDOW_MS)
+        } else if let Some(ids) = self.resume.current_worker_ids.take() {
+            // The user reviewed the already unlocked list. No identity remap is needed.
+            if ids.iter().all(|id| {
+                entries
+                    .iter()
+                    .any(|e| e.device.id == *id && e.device.access == Access::Available)
+            }) {
+                DeviceMatchResult::Matched(ids)
+            } else {
+                DeviceMatchResult::NeedsReview(vec![
+                    "Device access changed. Review the current list again.".into(),
+                ])
+            }
+        } else {
+            grant.match_once(&entries)
+        };
+        match result {
             DeviceMatchResult::Matched(ids) => {
                 self.resume.needs_review.clear();
                 self.send_pool_offer(ids, grant.allow_receive)
@@ -2003,6 +2060,7 @@ impl Agent {
             can_receive,
         };
         self.resume.input_state = InputState::WaitingForPeerApproval;
+        self.notice = self.peer_approval_notice();
         self.send(Control::PoolOffer {
             pool_nonce: local_nonce,
             devices,
@@ -2010,6 +2068,13 @@ impl Agent {
         })?;
         self.maybe_process_pending_offer()?;
         Ok(())
+    }
+
+    fn peer_approval_notice(&self) -> String {
+        format!(
+            "Approved here. Open InputShare on {} and click Review input.",
+            self.peer.as_deref().unwrap_or("the other computer")
+        )
     }
 
     fn maybe_process_pending_offer(&mut self) -> Result<()> {
@@ -2034,6 +2099,7 @@ impl Agent {
             Ok(devs) => devs,
             Err(e) => {
                 self.pending_peer_offer = None;
+                self.pool.clear_session();
                 self.resume.pool_phase = PoolPhase::Idle;
                 self.resume.input_state = InputState::NeedsLocalApproval;
                 self.notice = format!("{e:#}");
@@ -2042,6 +2108,8 @@ impl Agent {
             }
         };
         self.pending_peer_offer = None;
+        self.resume.input_state = InputState::Preparing;
+        self.notice = "Both computers approved. Starting input…".into();
         let (dialer_nonce, listener_nonce) = match self.conn.role {
             Some(TransportRole::Listener) => (peer_nonce, local_nonce),
             Some(TransportRole::Dialer) => (local_nonce, peer_nonce),
@@ -2254,6 +2322,7 @@ impl Agent {
                             .await;
                     }
                     Err(e) => {
+                        self.resume.pool_phase = PoolPhase::Idle;
                         self.resume.input_state = InputState::NeedsLocalApproval;
                         self.notice = format!("Authorization needed to resume input: {e:#}");
                         let _ =
@@ -2287,6 +2356,7 @@ impl Agent {
                 self.resume.input_state = InputState::Preparing;
             }
             Err(e) => {
+                self.resume.pool_phase = PoolPhase::Idle;
                 self.resume.input_state = InputState::NeedsLocalApproval;
                 self.notice = format!("Could not prepare input access: {e:#}");
                 let _ = self.send(Control::Availability(PeerAvailability::NeedsLocalApproval));
@@ -2299,9 +2369,28 @@ impl Agent {
         grant: resume::VolatileGrant,
         now_ms: u64,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.resume.worker_has_access
+            && self.resume.supervisor_grant.is_some()
+            && (!grant.remember_for_login
+                || self.resume.supervisor_grant.as_ref() != Some(&grant.supervisor_key()))
+        {
+            // A supervisor only permits the specific devices and direction it authorized.
+            self.worker.shutdown().await;
+            self.resume.worker_has_access = false;
+            self.resume.worker_inventory_ready = false;
+            self.resume.shutdown_supervisor();
+            if grant.remember_for_login {
+                // Keep the read-only inventory alive while polkit authorizes
+                // the new set of devices.
+                self.restore_readonly_worker().await;
+            }
+        }
         if self.resume.worker_has_access && self.resume.worker_inventory_ready {
             return self.begin_pool_negotiation_from_current_worker(now_ms);
         }
+        self.resume.current_worker_ids = None;
+        self.notice = "Preparing input. Approve any local system permission request.".into();
         let generation = self.conn.generation;
         let grant_rev = grant.revision;
         self.resume.pool_phase = PoolPhase::WaitingWorker;
@@ -2406,11 +2495,6 @@ impl Agent {
                     return Ok(true);
                 }
                 Event::Inventory(devices) => {
-                    let was_unlocking = self.state == State::Starting
-                        || matches!(
-                            self.resume.pool_phase,
-                            PoolPhase::WaitingWorker | PoolPhase::Settling { .. }
-                        );
                     if self.state == State::Starting {
                         self.state = State::Idle;
                         #[cfg(target_os = "windows")]
@@ -2453,6 +2537,8 @@ impl Agent {
                         ));
                     }
                     if self.link.is_some()
+                        && self.resume.worker_has_access
+                        && self.resume.worker_inventory_ready
                         && matches!(
                             self.resume.pool_phase,
                             PoolPhase::WaitingWorker | PoolPhase::Settling { .. }
@@ -2460,7 +2546,6 @@ impl Agent {
                     {
                         self.begin_pool_negotiation_from_current_worker(now_ms)?;
                     }
-                    let _ = was_unlocking;
                 }
                 Event::Armed => {
                     ensure!(self.link.is_some(), "Missing peer");
@@ -2651,7 +2736,7 @@ impl Agent {
                 self.conn.peer_availability = Some(av);
                 match av {
                     PeerAvailability::WaitingForUnlock => {
-                        if self.resume.pool_phase != PoolPhase::Active {
+                        if matches!(self.resume.pool_phase, PoolPhase::WaitingOffer { .. }) {
                             self.notice = format!(
                                 "Waiting for {} to unlock…",
                                 self.peer.as_deref().unwrap_or("peer")
@@ -2659,11 +2744,25 @@ impl Agent {
                         }
                     }
                     PeerAvailability::NeedsLocalApproval | PeerAvailability::ReviewDevices => {
-                        if self.resume.pool_phase != PoolPhase::Active {
-                            self.notice = format!(
-                                "Waiting for input approval on {}",
-                                self.peer.as_deref().unwrap_or("peer")
-                            );
+                        self.pending_peer_offer = None;
+                        if let PoolPhase::WaitingReady {
+                            local_nonce,
+                            offered_ids,
+                            can_receive,
+                            ..
+                        } = &self.resume.pool_phase
+                        {
+                            // The peer edited an offer while our reply was in flight.
+                            self.resume.pool_phase = PoolPhase::WaitingOffer {
+                                local_nonce: *local_nonce,
+                                offered_ids: offered_ids.clone(),
+                                can_receive: *can_receive,
+                            };
+                            self.resume.input_state = InputState::WaitingForPeerApproval;
+                        }
+                        // Do not overwrite the local approval prompt or a device error.
+                        if matches!(self.resume.pool_phase, PoolPhase::WaitingOffer { .. }) {
+                            self.notice = self.peer_approval_notice();
                         }
                     }
                     PeerAvailability::Paused => {
@@ -2703,10 +2802,28 @@ impl Agent {
                 can_receive,
             } => {
                 ensure!(
-                    self.resume.pool_phase != PoolPhase::Active,
-                    "Unexpected PoolOffer while active"
+                    !matches!(
+                        self.resume.pool_phase,
+                        PoolPhase::Active
+                            | PoolPhase::Arming { .. }
+                            | PoolPhase::WaitingReady { .. }
+                    ),
+                    "Unexpected PoolOffer after negotiation"
                 );
                 self.conn.peer_can_receive = can_receive;
+                if self.resume.pool_phase == PoolPhase::Idle && self.resume.needs_review.is_empty()
+                {
+                    let peer = self.peer.as_deref().unwrap_or("The other computer");
+                    self.notice = if devices.is_empty() {
+                        format!(
+                            "{peer} is ready to receive. Select Share for a device here, then click Review input."
+                        )
+                    } else {
+                        format!(
+                            "{peer} wants to share input. To accept, allow receiving here and click Review input."
+                        )
+                    };
+                }
                 self.pending_peer_offer = Some((pool_nonce, devices, can_receive));
                 self.maybe_process_pending_offer()?;
             }
@@ -2714,6 +2831,14 @@ impl Agent {
                 dialer_nonce,
                 listener_nonce,
             } => {
+                let our_nonce = if self.conn.role == Some(TransportRole::Listener) {
+                    listener_nonce
+                } else {
+                    dialer_nonce
+                };
+                if self.resume.withdrawn_nonce == Some(our_nonce) {
+                    return Ok(false);
+                }
                 let PoolPhase::WaitingReady {
                     local_nonce,
                     peer_nonce,
@@ -2851,6 +2976,13 @@ impl Agent {
                 ensure!(
                     self.resume.pool_phase == PoolPhase::Active,
                     "Unexpected offer"
+                );
+                ensure!(
+                    self.resume
+                        .grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.allow_receive),
+                    "Receiving input was not approved"
                 );
                 self.pool.offer(device)?;
             }

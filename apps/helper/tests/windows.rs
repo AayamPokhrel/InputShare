@@ -79,7 +79,7 @@ async fn read_only_helper_rejects_input_access() {
             .unwrap()
             .unwrap()
         {
-            Event::Inventory(_) => continue,
+            Event::KeyQuality(_) | Event::Inventory(_) => continue,
             Event::Stopped { detail, .. } => {
                 assert!(detail.contains("Read-only inventory"));
                 break;
@@ -104,7 +104,7 @@ async fn arm(stdin: &mut ChildStdin, stdout: &mut ChildStdout) {
             .unwrap()
             .unwrap()
         {
-            Event::Inventory(_) => continue,
+            Event::KeyQuality(_) | Event::Inventory(_) => continue,
             Event::Armed => return,
             Event::Stopped { detail, .. } => panic!("helper could not arm: {detail}"),
             _ => panic!("unexpected event before arming"),
@@ -151,7 +151,7 @@ async fn receive_shift(stdin: &mut ChildStdin, stdout: &mut ChildStdout) -> Rout
                 break;
             }
             Event::Pulse(stamp) => write(stdin, &Action::Renew(stamp)).await.unwrap(),
-            Event::Inventory(_) => {}
+            Event::KeyQuality(_) | Event::Inventory(_) => {}
             _ => panic!("receiver could not prepare"),
         }
     }

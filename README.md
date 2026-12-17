@@ -100,8 +100,11 @@ The user-space build alone does not install the required input filter driver. A 
 2. Open the desktop application on each computer and connect them to the same local network.
 3. Discover the other computer, or use manual pairing if discovery is unavailable.
 4. Compare peer fingerprints on both computers before accepting the pairing.
-5. Review and approve input access, select the devices to share, then assign them to the desired computer.
-6. Optionally configure a screen edge or corner and a group of devices to switch together.
+5. On the sending computer, check **Share** beside each device. On the receiving computer, check **Allow this computer to receive input from the peer**. For two-way sharing, do both on each computer.
+6. Click **Review input** on each computer and check the selected devices, peer and permissions. Choose **Confirm once** for this connection. Devices marked **manual only** need fresh approval after reconnecting. **Confirm for login** is available for eligible selections when automatic resume is enabled.
+7. When both computers show **Sharing**, choose **Send to peer** or **Use here**. You can also configure a screen edge or corner and a group of devices to switch together.
+
+If you see **Waiting for peer approval**, open InputShare on the other computer and review input there. Use **Review changes** to correct your own selection while waiting. **Stop** cancels a pending approval.
 
 Start with one nonessential peripheral until you have verified that routing and local recovery work on your hardware.
 

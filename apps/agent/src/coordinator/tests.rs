@@ -750,19 +750,32 @@ async fn group_crosses_and_returns_home_over_quic() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn transport_authenticated_cannot_route_inject_or_grab_without_consent() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let mut a = setup_manual(root.path(), "a").await?;
-    let mut b = setup_manual(root.path(), "b").await?;
+async fn paired_without_approval(root: &std::path::Path) -> Result<(Harness, Harness)> {
+    let mut a = make_harness(root, "a", None)?;
+    let mut b = make_harness(root, "b", None)?;
     a.agent.store.trust(b.agent.store.identity.cert.clone())?;
     b.agent.store.trust(a.agent.store.identity.cert.clone())?;
 
-    // Clear manual access so neither side has input consent.
-    a.agent.resume.worker_has_access = false;
-    b.agent.resume.worker_has_access = false;
-    a.agent.resume.pool_phase = PoolPhase::Idle;
-    b.agent.resume.pool_phase = PoolPhase::Idle;
+    for harness in [&mut a, &mut b] {
+        harness
+            .agent
+            .worker_event(WorkerEvent::Event(Event::KeyQuality(vec![
+                (7, false),
+                (9, false),
+            ])))?;
+        harness
+            .agent
+            .worker_event(WorkerEvent::Event(Event::Inventory(vec![
+                Device {
+                    access: Access::Restricted,
+                    ..mouse(7)
+                },
+                Device {
+                    access: Access::Restricted,
+                    ..keyboard(9)
+                },
+            ])))?;
+    }
 
     let addr = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
     let mut listener = SessionListener::bind(
@@ -822,6 +835,126 @@ async fn transport_authenticated_cannot_route_inject_or_grab_without_consent() -
         )
         .await;
 
+    Ok((a, b))
+}
+
+fn once(ids: &[u32], receive: bool) -> Command {
+    Command::ResumeInput {
+        device_ids: ids.to_vec(),
+        allow_receive: receive,
+        remember_for_login: false,
+        allow_internet_input: false,
+    }
+}
+
+fn unlocked_inventory(agent: &mut Agent) -> Result<()> {
+    agent.worker_event(WorkerEvent::Event(Event::KeyQuality(vec![
+        (107, false),
+        (109, false),
+        (105, true),
+    ])))?;
+    agent.worker_event(WorkerEvent::Event(Event::Inventory(vec![
+        mouse(107),
+        keyboard(109),
+        trackpad(105),
+    ])))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_usb_approval_and_receive_only_arm_both_peers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut a, mut b) = paired_without_approval(root.path()).await?;
+    next_step(&mut a.agent).await?;
+    next_step(&mut b.agent).await?;
+    for h in [&a, &b] {
+        assert!(h.agent.snapshot().capabilities.can_resume_input);
+        assert!(h.agent.notice.contains("Approval needed here"));
+    }
+    a.agent.command(once(&[7, 9], false)).await?;
+    unlocked_inventory(&mut a.agent)?;
+    assert_eq!(
+        a.agent.resume.input_state,
+        InputState::WaitingForPeerApproval
+    );
+    assert!(a.agent.snapshot().capabilities.can_resume_input);
+    next_step(&mut b.agent).await?;
+    let request = b.agent.snapshot().input_request.unwrap();
+    assert_eq!(request.device_count, 2);
+    assert!(!request.allow_receive);
+    assert!(b.agent.notice.contains("allow receiving here"));
+    assert_eq!(b.agent.resume.pool_phase, PoolPhase::Idle);
+    assert!(!b.agent.resume.worker_has_access);
+    b.agent.command(once(&[], true)).await?;
+    unlocked_inventory(&mut b.agent)?;
+    complete_v3_pool_arming(&mut a, &mut b).await?;
+    assert_eq!(b.agent.pool.row(Side::Peer, 107)?.stage, Stage::Home);
+    assert_eq!(b.agent.pool.row(Side::Peer, 109)?.stage, Stage::Home);
+    assert_eq!(a.agent.pool.row(Side::Local, 105)?.stage, Stage::Private);
+    assert!(b.agent.pool.row(Side::Peer, 105).is_err());
+    assert!(a.agent.command(once(&[], true)).await.is_err());
+    a.agent
+        .break_session(DisconnectCause::Suspend, "Sleep".into(), 11_000)
+        .await;
+    assert!(a.agent.resume.grant.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn editing_receive_only_while_peer_replies_uses_the_new_offer() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut a, mut b) = paired_without_approval(root.path()).await?;
+    next_step(&mut a.agent).await?;
+    next_step(&mut b.agent).await?;
+    a.agent.command(once(&[], true)).await?;
+    unlocked_inventory(&mut a.agent)?;
+    next_step(&mut b.agent).await?;
+    assert_eq!(b.agent.snapshot().input_request.unwrap().device_count, 0);
+    b.agent.command(once(&[7], true)).await?;
+    unlocked_inventory(&mut b.agent)?;
+    assert!(matches!(
+        b.agent.resume.pool_phase,
+        PoolPhase::WaitingReady { .. }
+    ));
+    a.agent.command(once(&[109], true)).await?;
+    complete_v3_pool_arming(&mut a, &mut b).await?;
+    assert_eq!(a.agent.pool.row(Side::Peer, 107)?.stage, Stage::Home);
+    assert_eq!(b.agent.pool.row(Side::Peer, 109)?.stage, Stage::Home);
+    assert!(b.agent.pool.row(Side::Peer, 107).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_port_needs_a_fresh_selection_from_the_unlocked_worker() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut a, _b) = paired_without_approval(root.path()).await?;
+    a.agent.command(once(&[7], false)).await?;
+    a.agent
+        .worker_event(WorkerEvent::Event(Event::KeyQuality(vec![
+            (107, false),
+            (108, false),
+        ])))?;
+    a.agent
+        .worker_event(WorkerEvent::Event(Event::Inventory(vec![
+            mouse(107),
+            mouse(108),
+        ])))?;
+    assert_eq!(a.agent.resume.input_state, InputState::NeedsLocalApproval);
+    let reason = a.agent.notice.clone();
+    next_step(&mut a.agent).await?;
+    assert_eq!(a.agent.notice, reason);
+    assert!(!a.agent.resume.needs_review.is_empty());
+    a.agent.command(once(&[108], false)).await?;
+    assert_eq!(a.agent.pool.row(Side::Local, 107)?.stage, Stage::Private);
+    assert_eq!(a.agent.pool.row(Side::Local, 108)?.stage, Stage::Home);
+    assert!(a.agent.resume.needs_review.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn transport_authenticated_cannot_route_inject_or_grab_without_consent() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut a, _b) = paired_without_approval(root.path()).await?;
     assert_eq!(
         a.agent.snapshot().connectivity,
         ConnectivityState::Authenticated

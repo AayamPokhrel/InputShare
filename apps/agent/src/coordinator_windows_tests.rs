@@ -133,6 +133,18 @@ async fn linux_device_can_be_prepared_and_received() -> Result<()> {
         bus: Bus::Usb,
         access: Access::Available,
     };
+    assert!(
+        agent
+            .incoming(Message::Control(Control::Offer(mouse.clone())))
+            .is_err()
+    );
+    agent.resume.build_manual_grant_from_pool(
+        &agent.pool.rows,
+        agent.desktop.session_key.clone(),
+        [42; 32],
+        NetworkScope::LanOnly,
+        true,
+    );
     agent.incoming(Message::Control(Control::Offer(mouse)))?;
     let route = Route { id: 7, revision: 1 };
     agent.incoming(Message::Control(Control::Prepare(route)))?;

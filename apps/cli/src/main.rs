@@ -46,6 +46,9 @@ fn format_connectivity(s: &Snapshot) -> String {
         ConnectivityState::Authenticating => "Authenticating".into(),
         ConnectivityState::Authenticated => match s.input_state {
             InputState::Active => "Sharing".into(),
+            InputState::Preparing => "Preparing input".into(),
+            InputState::NeedsLocalApproval => "Approval needed here".into(),
+            InputState::WaitingForPeerApproval => "Waiting for peer approval".into(),
             _ => "Connected · Input paused".into(),
         },
         ConnectivityState::Backoff => match s.retry_in_secs {

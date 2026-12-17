@@ -1,9 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use inputshare_core::{
     Access, ConnectivityState, DeviceId, DeviceKind, Edge, InputState, Layout, Member,
-    NetworkScope, Row, Side, Stage,
+    NetworkScope, Row, Side, Stage, TransportPath,
 };
 use inputshare_ipc::{
     self as ipc, CandidateSummary, Command, Preferences, Snapshot, State, Theme as Appearance,
@@ -58,9 +58,7 @@ fn device(row: &Row, state: &Snapshot, checked_ids: &BTreeSet<DeviceId>) -> Peri
         && state.paired.is_some()
         && row.host == Side::Local
         && matches!(row.device.access, Access::Available | Access::Restricted);
-    let weak_key = row.host == Side::Local
-        && (row.device.key == [0; 16]
-            || (!state.strong_keys.is_empty() && !state.strong_keys.contains(&row.device.id)));
+    let weak_key = row.host == Side::Local && !can_restore(row, state);
     let member = Member {
         host: row.host,
         key: row.device.key,
@@ -72,7 +70,7 @@ fn device(row: &Row, state: &Snapshot, checked_ids: &BTreeSet<DeviceId>) -> Peri
         selectable,
         selected: selectable && state.layout.members.contains(&member),
         checkable,
-        checked: checkable && (checked_ids.contains(&row.device.id) || row.stage == Stage::Home),
+        checked: checkable && checked_ids.contains(&row.device.id),
         weak_key,
         id: row_id(row).into(),
         name: row.device.name.as_str().into(),
@@ -80,7 +78,12 @@ fn device(row: &Row, state: &Snapshot, checked_ids: &BTreeSet<DeviceId>) -> Peri
         bus: row.device.bus.to_string().into(),
         host: host(row.host),
         target: host(row.target()),
-        status: row_label(row).into(),
+        status: if checkable && row.stage == Stage::Home {
+            "Offered"
+        } else {
+            row_label(row)
+        }
+        .into(),
         forwarded: row.stage == Stage::Forwarding,
         available: !action.is_empty(),
         action: action.into(),
@@ -132,6 +135,7 @@ fn status_label(state: &Snapshot) -> String {
             InputState::Active => "Sharing".into(),
             InputState::Preparing => "Preparing input".into(),
             InputState::WaitingForPeerApproval => "Waiting for peer approval".into(),
+            InputState::NeedsLocalApproval => "Approval needed here".into(),
             InputState::ReleaseUnconfirmed => "Release unconfirmed".into(),
             _ => "Connected · Input paused".into(),
         },
@@ -211,6 +215,8 @@ fn render(app: &App, state: &Snapshot, checked_ids: &BTreeSet<DeviceId>) {
     app.set_can_start(state.capabilities.can_start);
     app.set_can_retry(state.capabilities.can_retry);
     app.set_can_resume_input(state.capabilities.can_resume_input);
+    app.set_waiting_for_peer(state.input_state == InputState::WaitingForPeerApproval);
+    app.set_incoming_request(state.input_request.is_some() && state.capabilities.can_resume_input);
     app.set_can_stop(state.capabilities.can_stop);
     app.set_can_switch_to_local(state.capabilities.can_switch_to_local);
     app.set_can_unlink(state.capabilities.can_unlink_tailscale);
@@ -303,20 +309,157 @@ fn command(state: &Snapshot, action: &str, param: &str) -> Result<Command> {
 type Current = Arc<Mutex<Snapshot>>;
 type Checked = Arc<Mutex<BTreeSet<DeviceId>>>;
 
-fn sync_checked_from_ui(app: &App, checked: &Checked) {
-    let mut set = checked.lock().unwrap();
-    for item in app.get_devices().iter() {
-        if !item.checkable {
-            continue;
-        }
-        if let Ok(id) = item.id.trim_start_matches(['l', 'L']).parse::<u32>() {
-            if item.checked {
-                set.insert(id);
-            } else {
-                set.remove(&id);
-            }
+fn can_restore(row: &Row, state: &Snapshot) -> bool {
+    row.device.key != [0; 16]
+        && state.strong_keys.contains(&row.device.id)
+        && state
+            .rows
+            .iter()
+            .filter(|other| {
+                other.host == Side::Local
+                    && other.device.key == row.device.key
+                    && other.device.kind == row.device.kind
+            })
+            .count()
+            == 1
+}
+
+fn reconcile_checked(prev: &Snapshot, next: &Snapshot, checked: &mut BTreeSet<DeviceId>) {
+    // Helper IDs change on unlock. Drop stale selections, then seed the new
+    // offered rows once so an explicit uncheck survives subsequent snapshots.
+    checked.retain(|id| {
+        prev.paired == next.paired
+            && next.rows.iter().any(|row| {
+                row.host == Side::Local
+                    && row.device.id == *id
+                    && matches!(row.device.access, Access::Available | Access::Restricted)
+                    && prev
+                        .rows
+                        .iter()
+                        .any(|old| old.host == Side::Local && old.device == row.device)
+            })
+    });
+    for row in &next.rows {
+        if row.host == Side::Local
+            && row.stage == Stage::Home
+            && !prev.rows.iter().any(|old| old == row)
+        {
+            checked.insert(row.device.id);
         }
     }
+}
+
+struct Approval {
+    command: Command,
+    summary: String,
+    detail: String,
+    button: &'static str,
+}
+
+fn review_input(
+    state: &Snapshot,
+    checked: &BTreeSet<DeviceId>,
+    allow_receive: bool,
+    remember: bool,
+    internet: bool,
+) -> Result<Approval> {
+    ensure!(
+        state.paired.is_some() && !state.paused,
+        "Start the paired connection first."
+    );
+    ensure!(
+        state.capabilities.can_resume_input
+            || (state.connectivity != ConnectivityState::Authenticated
+                && !state.capabilities.can_start),
+        "The connection changed. Review input again."
+    );
+    ensure!(
+        !checked.is_empty() || allow_receive,
+        "Select Share beside a local device or allow receiving input."
+    );
+    let internet = internet && state.scope == NetworkScope::LanAndInternet;
+    ensure!(
+        !matches!(state.path, TransportPath::Tailscale { .. }) || internet,
+        "Allow input over Tailscale or switch to the local network."
+    );
+    if let Some(request) = &state.input_request {
+        ensure!(
+            request.device_count == 0 || allow_receive,
+            "To accept the other computer's devices, allow receiving here."
+        );
+        ensure!(
+            checked.is_empty() || request.allow_receive,
+            "The other computer must allow receiving before you can send devices."
+        );
+        ensure!(
+            request.device_count != 0 || !checked.is_empty(),
+            "The other computer is receiving only. Select Share beside a device here."
+        );
+    }
+    let mut manual = false;
+    for id in checked {
+        let row = state
+            .rows
+            .iter()
+            .find(|r| {
+                r.host == Side::Local
+                    && r.device.id == *id
+                    && matches!(r.device.access, Access::Available | Access::Restricted)
+            })
+            .context("Device list changed. Select the devices again.")?;
+        manual |= !can_restore(row, state);
+    }
+    let remember = remember && state.auto_reconnect && !manual;
+    let duration = if manual {
+        "Manual-only device selected. Approve once and review again after reconnecting."
+    } else if remember {
+        "Resume after sleep for this login."
+    } else {
+        "This connection only."
+    };
+    let network = if internet {
+        "LAN and Tailscale"
+    } else {
+        "Local network only"
+    };
+    let direction = if allow_receive {
+        "Allow peer control"
+    } else {
+        "No peer control"
+    };
+    Ok(Approval {
+        command: Command::ResumeInput {
+            device_ids: checked.iter().copied().collect(),
+            allow_receive,
+            remember_for_login: remember,
+            allow_internet_input: internet,
+        },
+        summary: format!(
+            "Share {} local device{}  ·  {direction}  ·  {network}",
+            checked.len(),
+            if checked.len() == 1 { "" } else { "s" }
+        ),
+        detail: duration.into(),
+        button: if remember {
+            "Confirm for login"
+        } else {
+            "Confirm once"
+        },
+    })
+}
+
+fn approval_changed(prev: &Snapshot, next: &Snapshot) -> bool {
+    prev.paired != next.paired
+        || prev.peer != next.peer
+        || prev.rows != next.rows
+        || prev.strong_keys != next.strong_keys
+        || prev.path != next.path
+        || prev.scope != next.scope
+        || prev.auto_reconnect != next.auto_reconnect
+        || prev.paused != next.paused
+        || prev.input_state != next.input_state
+        || prev.input_request != next.input_request
+        || prev.capabilities.can_resume_input != next.capabilities.can_resume_input
 }
 
 fn group_settings(app: &App, current: Current, checked: Checked, tx: mpsc::Sender<Command>) {
@@ -394,10 +537,33 @@ async fn updates_once(ui: &slint::Weak<App>, current: &Current, checked: &Checke
         let model = current.clone();
         let ch_ref = checked.clone();
         ui.upgrade_in_event_loop(move |app| {
-            sync_checked_from_ui(&app, &ch_ref);
-            let ch = ch_ref.lock().unwrap();
+            let mut ch = ch_ref.lock().unwrap();
             let mut prev = model.lock().unwrap();
             if *prev != next {
+                reconcile_checked(&prev, &next, &mut ch);
+                if approval_changed(&prev, &next) {
+                    app.set_review_summary("".into());
+                }
+                if prev.paired != next.paired {
+                    app.set_allow_receive(false);
+                    app.set_remember_login(false);
+                    app.set_allow_internet_input(false);
+                }
+                if next.input_state == InputState::WaitingForPeerApproval
+                    && prev.input_state != next.input_state
+                {
+                    app.set_allow_receive(next.allow_receive);
+                    app.set_remember_login(next.resume_for_login);
+                    app.set_allow_internet_input(next.allow_internet_input);
+                }
+                if next.input_request.is_some()
+                    && prev.input_request.is_none()
+                    && next.capabilities.can_resume_input
+                {
+                    app.set_settings(false);
+                    app.window().set_minimized(false);
+                    let _ = app.show();
+                }
                 render(&app, &next, &ch);
                 *prev = next;
             }
@@ -436,6 +602,8 @@ fn connect(
                             let checked_c = checked.clone();
                             let _ = ui_c.upgrade_in_event_loop(move |app| {
                                 let blank = Snapshot::default();
+                                app.set_review_summary("".into());
+                                checked_c.lock().unwrap().clear();
                                 *current_c.lock().unwrap() = blank.clone();
                                 render(&app, &blank, &checked_c.lock().unwrap());
                                 app.set_phase("Offline".into());
@@ -495,6 +663,79 @@ fn connect(
         })
     });
     Ok(())
+}
+
+fn input_controls(
+    app: &App,
+    snapshot: Current,
+    checked: Checked,
+    resume_tx: mpsc::Sender<Command>,
+) {
+    let ui = app.as_weak();
+    let selection = checked.clone();
+    app.on_check_device(move |row, enabled| {
+        let Some(app) = ui.upgrade() else { return };
+        let Some(id) = row
+            .strip_prefix('L')
+            .and_then(|id| id.parse::<DeviceId>().ok())
+        else {
+            return;
+        };
+        if enabled {
+            selection.lock().unwrap().insert(id);
+        } else {
+            selection.lock().unwrap().remove(&id);
+        }
+        for model in [app.get_devices(), app.get_all_devices()] {
+            if let Some((i, mut device)) = model.iter().enumerate().find(|(_, d)| d.id == row) {
+                device.checked = enabled;
+                model.set_row_data(i, device);
+            }
+        }
+    });
+
+    let ui = app.as_weak();
+
+    app.on_resume_input(move |confirm| {
+        let Some(app) = ui.upgrade() else { return };
+        let result = review_input(
+            &snapshot.lock().unwrap(),
+            &checked.lock().unwrap(),
+            app.get_allow_receive(),
+            app.get_remember_login(),
+            app.get_allow_internet_input(),
+        );
+        match result {
+            Err(e) => {
+                app.set_review_summary("".into());
+                app.set_error(e.to_string().into());
+            }
+            Ok(review) if !confirm => {
+                app.set_error("".into());
+                app.set_review_summary(review.summary.into());
+                app.set_review_detail(review.detail.into());
+                app.set_confirm_label(review.button.into());
+                app.set_review_devices(
+                    Rc::new(VecModel::from(
+                        app.get_devices()
+                            .iter()
+                            .filter(|d| d.checkable && d.checked)
+                            .collect::<Vec<_>>(),
+                    ))
+                    .into(),
+                );
+            }
+            Ok(review) => {
+                if app.get_review_summary().is_empty() {
+                    return;
+                }
+                app.set_review_summary("".into());
+                if resume_tx.try_send(review.command).is_err() {
+                    error(&ui, anyhow::anyhow!("Agent unavailable"));
+                }
+            }
+        }
+    });
 }
 
 fn main() -> Result<()> {
@@ -578,23 +819,7 @@ fn main() -> Result<()> {
         }
     });
 
-    let resume_tx = send.clone();
-    let ui = app.as_weak();
-    let checked_resume = checked.clone();
-    app.on_resume_input(move |allow_receive, remember_login, allow_internet| {
-        let Some(app) = ui.upgrade() else { return };
-        sync_checked_from_ui(&app, &checked_resume);
-        let ids: Vec<u32> = checked_resume.lock().unwrap().iter().copied().collect();
-        let cmd = Command::ResumeInput {
-            device_ids: ids,
-            allow_receive,
-            remember_for_login: remember_login,
-            allow_internet_input: allow_internet,
-        };
-        if resume_tx.try_send(cmd).is_err() {
-            error(&ui, anyhow::anyhow!("Agent unavailable"));
-        }
-    });
+    input_controls(&app, current.clone(), checked, send.clone());
 
     let ui = app.as_weak();
     let quit_flag = quitting.clone();
@@ -667,6 +892,137 @@ mod tests {
             },
             host,
         )
+    }
+
+    #[test]
+    fn review_confirms_the_visible_selection_only_once() {
+        use slint::platform::{
+            PlatformError, WindowAdapter,
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+        };
+        struct TestPlatform(Rc<MinimalSoftwareWindow>);
+        impl slint::platform::Platform for TestPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(TestPlatform(window.clone()))).unwrap();
+        let app = App::new().unwrap();
+        let mut state = Snapshot {
+            state: State::Authenticated,
+            connectivity: ConnectivityState::Authenticated,
+            path: TransportPath::Lan,
+            input_state: InputState::NeedsLocalApproval,
+            name: "Laptop".into(),
+            peer: Some("Workstation".into()),
+            paired: Some("12345678".into()),
+            auto_reconnect: true,
+            rows: vec![row(Access::Restricted, Side::Local)],
+            ..Snapshot::default()
+        };
+        state.capabilities.can_resume_input = true;
+        state.capabilities.can_stop = true;
+        let mut keyboard = row(Access::Restricted, Side::Local);
+        keyboard.device.kind = DeviceKind::Keyboard;
+        keyboard.device.id = 9;
+        keyboard.device.name = "USB Keyboard".into();
+        state.rows.push(keyboard);
+        let mut extra = row(Access::Unconfirmed, Side::Local);
+        extra.device.id = 10;
+        state.rows.push(extra);
+        let (tx, mut rx) = mpsc::channel(4);
+        let checked = Checked::default();
+        input_controls(
+            &app,
+            Arc::new(Mutex::new(state.clone())),
+            checked.clone(),
+            tx,
+        );
+        render(&app, &state, &BTreeSet::new());
+        window.set_size(slint::PhysicalSize::new(860, 640));
+        app.show().unwrap();
+        let draw = || {
+            let mut buffer = vec![slint::Rgb8Pixel::default(); 860 * 640];
+            window.request_redraw();
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut buffer, 860);
+            }));
+        };
+        app.invoke_resume_input(false);
+        assert!(!app.get_error().is_empty());
+        app.set_show_interfaces(true);
+        app.invoke_check_device("L7".into(), true);
+        app.set_show_interfaces(false);
+        app.invoke_check_device("L9".into(), true);
+        app.set_remember_login(true);
+        app.set_allow_receive(true);
+        app.set_error("".into());
+        draw();
+        app.invoke_resume_input(false);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.get_confirm_label(), "Confirm once");
+        assert_eq!(app.get_review_devices().row_count(), 2);
+        draw();
+        app.set_review_summary("".into());
+        app.invoke_resume_input(true);
+        assert!(rx.try_recv().is_err());
+        app.invoke_resume_input(false);
+        app.invoke_resume_input(true);
+        assert!(matches!(rx.try_recv(), Ok(Command::ResumeInput {
+            device_ids, allow_receive: true, remember_for_login: false, allow_internet_input: false,
+        }) if device_ids == [7,9]));
+        app.invoke_resume_input(true);
+        assert!(rx.try_recv().is_err());
+        app.hide().unwrap();
+    }
+
+    #[test]
+    fn peer_request_requires_compatible_directions() {
+        let mut state = Snapshot {
+            paired: Some("test".into()),
+            auto_reconnect: true,
+            input_request: Some(ipc::InputRequest {
+                device_count: 2,
+                allow_receive: false,
+            }),
+            rows: vec![row(Access::Restricted, Side::Local)],
+            strong_keys: vec![7],
+            ..Snapshot::default()
+        };
+        let selected = BTreeSet::from([7]);
+        assert!(review_input(&state, &selected, false, true, false).is_err());
+        assert!(review_input(&state, &selected, true, true, false).is_err());
+        assert!(review_input(&state, &BTreeSet::new(), true, false, false).is_ok());
+        state.input_request = Some(ipc::InputRequest {
+            device_count: 0,
+            allow_receive: true,
+        });
+        assert!(review_input(&state, &BTreeSet::new(), true, false, false).is_err());
+        let review = review_input(&state, &selected, false, true, false).unwrap();
+        assert!(matches!(
+            review.command,
+            Command::ResumeInput {
+                remember_for_login: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn new_worker_ids_replace_old_ones_and_unchecking_sticks() {
+        let mut prev = Snapshot::default();
+        prev.rows.push(row(Access::Restricted, Side::Local));
+        let mut next = prev.clone();
+        next.rows[0].device.id = 107;
+        next.rows[0].device.access = Access::Available;
+        next.rows[0].stage = Stage::Home;
+        let mut checked = BTreeSet::from([7]);
+        reconcile_checked(&prev, &next, &mut checked);
+        assert_eq!(checked, BTreeSet::from([107]));
+        checked.clear();
+        reconcile_checked(&next, &next, &mut checked);
+        assert!(checked.is_empty());
     }
 
     #[test]

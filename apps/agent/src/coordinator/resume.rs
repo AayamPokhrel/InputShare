@@ -1,15 +1,18 @@
 #[cfg(any(target_os = "linux", test))]
 use crate::worker::LoginSupervisor;
 use anyhow::{Result, bail, ensure};
+#[cfg(any(target_os = "linux", test))]
+use inputshare_core::DeviceKind;
 use inputshare_core::{
-    Access, ApprovedDevice, Device, DeviceId, DeviceKind, InputState, InventoryEntry, MAX_DEVICES,
-    NetworkScope, PathKind, Row, Side, Stage, display_name,
+    Access, ApprovedDevice, Device, DeviceId, DeviceMatchResult, InputState, InventoryEntry,
+    MAX_DEVICES, NetworkScope, PathKind, Row, Side, Stage, display_name,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const SETTLING_WINDOW_MS: u64 = 5_000;
 pub const NEGOTIATE_TIMEOUT_MS: u64 = 10_000;
 
+#[cfg(any(target_os = "linux", test))]
 pub type SupervisorGrantKey = (Vec<([u8; 16], DeviceKind)>, bool);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,10 +43,42 @@ impl VolatileGrant {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn supervisor_key(&self) -> SupervisorGrantKey {
         let mut devs: Vec<_> = self.send_devices.iter().map(|d| (d.key, d.kind)).collect();
         devs.sort_by_key(|(k, kind)| (*k, *kind as u8));
         (devs, self.allow_receive)
+    }
+
+    // A newly authorized helper assigns fresh row IDs. Only bridge this one
+    // transition for an explicit selection. Never use a port to restore on wake.
+    pub fn match_once(&self, inventory: &[InventoryEntry]) -> DeviceMatchResult {
+        let mut ids = Vec::new();
+        for expected in &self.send_devices {
+            let mut hits = inventory.iter().filter(|entry| {
+                entry.device.kind == expected.kind && entry.device.key == expected.key
+            });
+            let Some(entry) = hits.next().filter(|entry| {
+                expected.key != [0; 16]
+                    && entry.device.access == Access::Available
+                    && entry.device.bus == expected.bus
+                    && entry.device.name == expected.name
+                    && entry.strong_key == expected.strong_key
+            }) else {
+                return DeviceMatchResult::NeedsReview(vec![format!(
+                    "Check {} in the unlocked list and review input again.",
+                    expected.name
+                )]);
+            };
+            if hits.next().is_some() || ids.contains(&entry.device.id) {
+                return DeviceMatchResult::NeedsReview(vec![format!(
+                    "Multiple devices match {}. Select the correct row and review again.",
+                    expected.name
+                )]);
+            }
+            ids.push(entry.device.id);
+        }
+        DeviceMatchResult::Matched(ids)
     }
 }
 
@@ -83,6 +118,8 @@ pub struct ResumeState {
     pub grant: Option<VolatileGrant>,
     pub grant_revision: u64,
     pub pool_phase: PoolPhase,
+    pub withdrawn_nonce: Option<[u8; 16]>,
+    pub current_worker_ids: Option<Vec<DeviceId>>,
     pub input_state: InputState,
     pub strong_keys: BTreeMap<DeviceId, bool>,
     pub needs_review: Vec<String>,
@@ -115,15 +152,7 @@ impl ResumeState {
             .filter(|r| r.host == Side::Local)
             .map(|r| InventoryEntry {
                 device: r.device.clone(),
-                strong_key: self
-                    .strong_keys
-                    .get(&r.device.id)
-                    .copied()
-                    .unwrap_or_else(|| {
-                        // Test fixtures may omit KeyQuality; a nonzero key in simulated
-                        // inventory is treated as strong unless explicitly marked weak.
-                        r.device.key != [0; 16]
-                    }),
+                strong_key: self.strong_keys.get(&r.device.id).copied().unwrap_or(false),
             })
             .collect()
     }
@@ -152,27 +181,28 @@ impl ResumeState {
                 "{} cannot be shared",
                 entry.device.name
             );
+            let unique = entries
+                .iter()
+                .filter(|other| {
+                    other.device.key == entry.device.key && other.device.kind == entry.device.kind
+                })
+                .count()
+                == 1;
             if req.remember_for_login {
                 ensure!(
                     entry.device.key != [0; 16] && entry.strong_key,
                     "{} lacks a unique hardware serial and cannot be restored automatically after sleep",
                     entry.device.name
                 );
-                let dup_count = entries
-                    .iter()
-                    .filter(|other| {
-                        other.device.key == entry.device.key
-                            && other.device.kind == entry.device.kind
-                    })
-                    .count();
                 ensure!(
-                    dup_count == 1,
+                    unique,
                     "Multiple devices share {}'s hardware ID; cannot restore automatically",
                     entry.device.name
                 );
             }
             selected.push(ApprovedDevice {
-                key: entry.device.key,
+                // Ambiguous IDs cannot be carried across a helper restart.
+                key: if unique { entry.device.key } else { [0; 16] },
                 kind: entry.device.kind,
                 bus: entry.device.bus,
                 name: entry.device.name.clone(),
@@ -182,6 +212,9 @@ impl ResumeState {
         self.grant_revision = self.grant_revision.saturating_add(1);
         self.last_selected_keys = selected.iter().map(|d| d.key).collect();
         self.last_allow_receive = req.allow_receive;
+        self.current_worker_ids =
+            (self.worker_has_access && self.worker_inventory_ready && !req.remember_for_login)
+                .then(|| req.device_ids.to_vec());
         let grant = VolatileGrant {
             session_key: req.session_key,
             peer_digest: req.peer_digest,
@@ -205,19 +238,19 @@ impl ResumeState {
         scope: NetworkScope,
         can_receive: bool,
     ) -> VolatileGrant {
-        let send_devices = rows
+        let selected: Vec<_> = rows
             .iter()
             .filter(|r| r.host == Side::Local && r.stage == Stage::Home)
+            .collect();
+        self.current_worker_ids = Some(selected.iter().map(|r| r.device.id).collect());
+        let send_devices = selected
+            .into_iter()
             .map(|r| ApprovedDevice {
                 key: r.device.key,
                 kind: r.device.kind,
                 bus: r.device.bus,
                 name: r.device.name.clone(),
-                strong_key: self
-                    .strong_keys
-                    .get(&r.device.id)
-                    .copied()
-                    .unwrap_or(r.device.key != [0; 16]),
+                strong_key: self.strong_keys.get(&r.device.id).copied().unwrap_or(false),
             })
             .collect();
         self.grant_revision = self.grant_revision.saturating_add(1);
@@ -237,6 +270,7 @@ impl ResumeState {
 
     pub fn clear_grant(&mut self) {
         self.grant = None;
+        self.current_worker_ids = None;
         self.needs_review.clear();
         self.pool_phase = PoolPhase::Idle;
         self.shutdown_supervisor();
