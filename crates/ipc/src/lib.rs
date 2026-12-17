@@ -175,6 +175,14 @@ pub struct Snapshot {
     pub input_request: Option<InputRequest>,
 }
 
+impl Snapshot {
+    pub fn has_shared_devices(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.stage != inputshare_core::Stage::Private)
+    }
+}
+
 pub type Response = Result<Snapshot, String>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

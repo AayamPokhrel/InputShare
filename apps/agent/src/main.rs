@@ -98,6 +98,19 @@ async fn shutdown_signal() -> Result<()> {
     Ok(())
 }
 
+fn publish_status(agent: &mut Agent, publish: &watch::Sender<Snapshot>) {
+    agent.update_cursor();
+    publish.send_if_modified(|last| {
+        let next = agent.snapshot();
+        if *last == next {
+            false
+        } else {
+            *last = next;
+            true
+        }
+    });
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let (listener, _lock) = ipc::listen()?;
@@ -137,7 +150,9 @@ async fn main() -> Result<()> {
                 if !stay && idle.elapsed() > Duration::from_secs(60) {
                     break Ok(());
                 }
-                agent.tick().await
+                // Compare against the last published state so a missed event
+                // cannot leave an already-open window stale indefinitely.
+                agent.tick().await.map(|()| agent.snapshot() != *publish.borrow())
             }
             event = agent.next() => event,
         };
@@ -151,16 +166,7 @@ async fn main() -> Result<()> {
                 break Err(e);
             }
         }
-        agent.update_cursor();
-        publish.send_if_modified(|last| {
-            let next = agent.snapshot();
-            if *last == next {
-                false
-            } else {
-                *last = next;
-                true
-            }
-        });
+        publish_status(&mut agent, &publish);
     };
     let stopped = agent.shutdown().await;
     server.abort();

@@ -98,6 +98,7 @@ pub enum PoolPhase {
     WaitingReady {
         local_nonce: [u8; 16],
         peer_nonce: [u8; 16],
+        deadline_ms: u64,
         offered_ids: Vec<DeviceId>,
         can_receive: bool,
         peer_devices: Vec<Device>,
@@ -313,8 +314,10 @@ pub fn validate_remote_pool_offer(
     if !cleaned.is_empty() && !local_can_receive {
         bail!("Local computer has not allowed receiving input");
     }
-    if local_offered_count == 0 && cleaned.is_empty() {
-        bail!("Select at least one shared device on either computer");
+    // As in v1.0, two consenting receivers can connect before picking
+    // devices. Each local device stays private until its owner clicks Share.
+    if local_offered_count == 0 && cleaned.is_empty() && !(peer_can_receive && local_can_receive) {
+        bail!("Share a device or enable receiving on both computers");
     }
     Ok(cleaned)
 }

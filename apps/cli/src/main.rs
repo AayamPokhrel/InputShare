@@ -45,6 +45,7 @@ fn format_connectivity(s: &Snapshot) -> String {
         ConnectivityState::LookingForPeer => "Looking for peer".into(),
         ConnectivityState::Authenticating => "Authenticating".into(),
         ConnectivityState::Authenticated => match s.input_state {
+            InputState::Active if !s.has_shared_devices() => "Ready to share".into(),
             InputState::Active => "Sharing".into(),
             InputState::Preparing => "Preparing input".into(),
             InputState::NeedsLocalApproval => "Approval needed here".into(),

@@ -100,9 +100,10 @@ The user-space build alone does not install the required input filter driver. A 
 2. Open the desktop application on each computer and connect them to the same local network.
 3. Discover the other computer, or use manual pairing if discovery is unavailable.
 4. Compare peer fingerprints on both computers before accepting the pairing.
-5. On the sending computer, check **Share** beside each device. On the receiving computer, check **Allow this computer to receive input from the peer**. For two-way sharing, do both on each computer.
-6. Click **Review input** on each computer and check the selected devices, peer and permissions. Choose **Confirm once** for this connection. Devices marked **manual only** need fresh approval after reconnecting. **Confirm for login** is available for eligible selections when automatic resume is enabled.
-7. When both computers show **Sharing**, choose **Send to peer** or **Use here**. You can also configure a screen edge or corner and a group of devices to switch together.
+5. Click **Start** if paused. Once connected on the local network, choose **Enable receiving once** on each computer to allow the paired computer to send input for this connection. Both screens will show **Ready to share**. All local devices stay private.
+6. Click **Share** beside each device you want to use across computers. Choose **Send to peer**, **Use here** or **Return home** to move it. For two-way screen handoff, open **Settings**, choose an edge or corner, and save a group with a pointer and any keyboards you want to move with it.
+
+For one-way sharing or more control, select devices on the sender before enabling receiving. Check **Allow this computer to receive input from the peer** only on computers you want to control. Click **Review input** and confirm the selection on each computer. Devices marked **manual only** need fresh approval after reconnecting. **Confirm for login** is available for eligible selections when automatic resume is enabled.
 
 If you see **Waiting for peer approval**, open InputShare on the other computer and review input there. Use **Review changes** to correct your own selection while waiting. **Stop** cancels a pending approval.
 

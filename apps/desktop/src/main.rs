@@ -53,8 +53,10 @@ fn device(row: &Row, state: &Snapshot, checked_ids: &BTreeSet<DeviceId>) -> Peri
         (State::Connected, Stage::Home) => "Use here",
         _ => "",
     };
-    let checkable = state.state != State::Connected
-        && state.state != State::Unlocked
+    let checkable = !matches!(
+        state.state,
+        State::Connected | State::Unlocked | State::Unlocking
+    ) && state.input_state != InputState::Preparing
         && state.paired.is_some()
         && row.host == Side::Local
         && matches!(row.device.access, Access::Available | Access::Restricted);
@@ -132,6 +134,7 @@ fn status_label(state: &Snapshot) -> String {
         ConnectivityState::LookingForPeer => "Looking for peer".into(),
         ConnectivityState::Authenticating => "Authenticating".into(),
         ConnectivityState::Authenticated => match state.input_state {
+            InputState::Active if !state.has_shared_devices() => "Ready to share".into(),
             InputState::Active => "Sharing".into(),
             InputState::Preparing => "Preparing input".into(),
             InputState::WaitingForPeerApproval => "Waiting for peer approval".into(),
@@ -215,6 +218,8 @@ fn render(app: &App, state: &Snapshot, checked_ids: &BTreeSet<DeviceId>) {
     app.set_can_start(state.capabilities.can_start);
     app.set_can_retry(state.capabilities.can_retry);
     app.set_can_resume_input(state.capabilities.can_resume_input);
+    app.set_has_shared_devices(state.has_shared_devices());
+    app.set_receive_once_available(can_receive_once(state) && checked_ids.is_empty());
     app.set_waiting_for_peer(state.input_state == InputState::WaitingForPeerApproval);
     app.set_incoming_request(state.input_request.is_some() && state.capabilities.can_resume_input);
     app.set_can_stop(state.capabilities.can_stop);
@@ -243,6 +248,14 @@ fn render(app: &App, state: &Snapshot, checked_ids: &BTreeSet<DeviceId>) {
     }
 }
 
+fn can_receive_once(state: &Snapshot) -> bool {
+    state.capabilities.can_resume_input
+        && state.path == TransportPath::Lan
+        && state.input_state == InputState::NeedsLocalApproval
+        && state.needs_review.is_empty()
+        && !state.release_unconfirmed
+}
+
 fn command(state: &Snapshot, action: &str, param: &str) -> Result<Command> {
     Ok(match action {
         "wait" => Command::Pair {
@@ -268,6 +281,18 @@ fn command(state: &Snapshot, action: &str, param: &str) -> Result<Command> {
         "trust" => Command::Trust(state.candidate.clone().context("No pending pairing")?),
         "forget" => Command::Forget,
         "start" => Command::Start,
+        "receive-once" => {
+            ensure!(
+                can_receive_once(state),
+                "The connection changed. Review input again."
+            );
+            Command::ResumeInput {
+                device_ids: Vec::new(),
+                allow_receive: true,
+                remember_for_login: false,
+                allow_internet_input: false,
+            }
+        }
         "retry" => Command::RetryNow,
         "switch-local" => Command::SwitchToLocal,
         "link-yes" => Command::LinkTailscale(true),
@@ -390,10 +415,6 @@ fn review_input(
         ensure!(
             checked.is_empty() || request.allow_receive,
             "The other computer must allow receiving before you can send devices."
-        );
-        ensure!(
-            request.device_count != 0 || !checked.is_empty(),
-            "The other computer is receiving only. Select Share beside a device here."
         );
     }
     let mut manual = false;
@@ -673,6 +694,7 @@ fn input_controls(
 ) {
     let ui = app.as_weak();
     let selection = checked.clone();
+    let current = snapshot.clone();
     app.on_check_device(move |row, enabled| {
         let Some(app) = ui.upgrade() else { return };
         let Some(id) = row
@@ -686,6 +708,9 @@ fn input_controls(
         } else {
             selection.lock().unwrap().remove(&id);
         }
+        app.set_receive_once_available(
+            can_receive_once(&current.lock().unwrap()) && selection.lock().unwrap().is_empty(),
+        );
         for model in [app.get_devices(), app.get_all_devices()] {
             if let Some((i, mut device)) = model.iter().enumerate().find(|(_, d)| d.id == row) {
                 device.checked = enabled;
@@ -949,10 +974,18 @@ mod tests {
                 renderer.render(&mut buffer, 860);
             }));
         };
+        assert!(app.get_receive_once_available());
+        assert!(
+            matches!(command(&state,"receive-once","").unwrap(), Command::ResumeInput {
+            device_ids, allow_receive: true, remember_for_login: false, allow_internet_input: false,
+        } if device_ids.is_empty())
+        );
+        draw();
         app.invoke_resume_input(false);
         assert!(!app.get_error().is_empty());
         app.set_show_interfaces(true);
         app.invoke_check_device("L7".into(), true);
+        assert!(!app.get_receive_once_available());
         app.set_show_interfaces(false);
         app.invoke_check_device("L9".into(), true);
         app.set_remember_login(true);
@@ -974,6 +1007,34 @@ mod tests {
         }) if device_ids == [7,9]));
         app.invoke_resume_input(true);
         assert!(rx.try_recv().is_err());
+        state.capabilities.can_resume_input = false;
+        state.input_state = InputState::Preparing;
+        state.notice = "Both computers approved. Starting input…".into();
+        render(&app, &state, &BTreeSet::new());
+        assert!(!app.get_receive_once_available());
+        draw();
+        state.state = State::Connected;
+        state.input_state = InputState::Active;
+        state.notice.clear();
+        state.rows[0].device.access = Access::Available;
+        state.rows[1].device.access = Access::Available;
+        render(&app, &state, &BTreeSet::new());
+        assert_eq!(app.get_status_label(), "Ready to share");
+        assert_eq!(app.get_devices().row_data(0).unwrap().action, "Share");
+        draw();
+        state.rows[0].stage = Stage::Home;
+        state.rows[1].stage = Stage::Home;
+        state.rows.push(row(Access::Available, Side::Peer));
+        render(&app, &state, &BTreeSet::new());
+        assert_eq!(app.get_phase(), "Connected");
+        assert_eq!(app.get_status_label(), "Sharing");
+        assert!(app.get_notice().is_empty());
+        assert_eq!(
+            app.get_devices().row_data(0).unwrap().action,
+            "Send to peer"
+        );
+        assert_eq!(app.get_devices().row_data(2).unwrap().action, "Use here");
+        draw();
         app.hide().unwrap();
     }
 
@@ -998,7 +1059,7 @@ mod tests {
             device_count: 0,
             allow_receive: true,
         });
-        assert!(review_input(&state, &BTreeSet::new(), true, false, false).is_err());
+        assert!(review_input(&state, &BTreeSet::new(), true, false, false).is_ok());
         let review = review_input(&state, &selected, false, true, false).unwrap();
         assert!(matches!(
             review.command,

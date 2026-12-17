@@ -99,6 +99,9 @@ fn make_harness(dir: &std::path::Path, name: &str, store: Option<Store>) -> Resu
     let mut agent = Agent::with_backends(store, worker, name.into(), platform, lan, ts);
     agent.conn.fixed_jitter_pm = Some(1000);
     agent.now_override = Some(10_000);
+    // Keep timer baselines on the same simulated clock, even in a freshly booted VM.
+    agent.conn.last_boottime_ms = agent.now_ms();
+    agent.conn.last_sanity_check_ms = agent.now_ms();
     let act_ref = actions.clone();
     let ev_ref = events.clone();
     agent.test_worker_factory = Some(Box::new(move |_access| {
@@ -197,16 +200,30 @@ async fn complete_v3_pool_arming(a: &mut Harness, b: &mut Harness) -> Result<()>
     a.agent.worker_event(WorkerEvent::Event(Event::Pulse(10)))?;
     b.agent.worker_event(WorkerEvent::Event(Event::Pulse(10)))?;
 
+    // Model the desktop subscription. Reading the live agent directly would
+    // hide a transition that never reaches the watch channel.
+    let (a_tx, a_ui) = tokio::sync::watch::channel(a.agent.snapshot());
+    let (b_tx, b_ui) = tokio::sync::watch::channel(b.agent.snapshot());
     for _ in 0..8 {
-        if a.agent.derive_state() == State::Connected && b.agent.derive_state() == State::Connected
-        {
+        if a_ui.borrow().state == State::Connected && b_ui.borrow().state == State::Connected {
             break;
         }
-        let _ = tokio::time::timeout(Duration::from_millis(40), a.agent.next()).await;
-        let _ = tokio::time::timeout(Duration::from_millis(40), b.agent.next()).await;
+        for (agent, tx) in [(&mut a.agent, &a_tx), (&mut b.agent, &b_tx)] {
+            if let Ok(change) = tokio::time::timeout(Duration::from_millis(40), agent.next()).await
+                && change?
+            {
+                crate::publish_status(agent, tx);
+            }
+        }
     }
     assert_eq!(a.agent.derive_state(), State::Connected);
     assert_eq!(b.agent.derive_state(), State::Connected);
+    for ui in [a_ui, b_ui] {
+        let status = ui.borrow();
+        assert_eq!(status.state, State::Connected, "{}", status.notice);
+        assert_eq!(status.input_state, InputState::Active);
+        assert!(status.notice.is_empty());
+    }
     assert!(matches!(recv_action(&a.actions).await?, Action::Renew(10)));
     assert!(matches!(recv_action(&b.actions).await?, Action::Renew(10)));
     Ok(())
@@ -653,7 +670,54 @@ async fn group_crosses_and_returns_home_over_quic() -> Result<()> {
     a.agent.command(Command::Listen(addr)).await?;
     b.agent.command(Command::Connect(addr)).await?;
     complete_v3_pool_arming(&mut a, &mut b).await?;
+    check_group_round_trip(a, b, inputshare_core::Edge::Right).await
+}
 
+#[tokio::test]
+async fn enable_receiving_then_share_devices_and_cross_a_hot_corner() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut a, mut b) = paired_without_approval(root.path()).await?;
+    for h in [&mut a, &mut b] {
+        next_step(&mut h.agent).await?;
+        h.agent.command(once(&[], true)).await?;
+        h.agent
+            .worker_event(WorkerEvent::Event(Event::KeyQuality(vec![
+                (7, false),
+                (9, false),
+            ])))?;
+        h.agent
+            .worker_event(WorkerEvent::Event(Event::Inventory(vec![
+                mouse(7),
+                keyboard(9),
+            ])))?;
+    }
+    complete_v3_pool_arming(&mut a, &mut b).await?;
+    for h in [&a, &b] {
+        assert!(
+            h.agent
+                .snapshot()
+                .rows
+                .iter()
+                .all(|r| r.host == Side::Local && r.stage == Stage::Private)
+        );
+        assert!(!h.agent.snapshot().resume_for_login);
+    }
+    // A user can now add a device from either end without restarting input.
+    a.agent.command(Command::Share(7, true)).await?;
+    a.agent.command(Command::Share(9, true)).await?;
+    b.agent.command(Command::Share(7, true)).await?;
+    next_step(&mut a.agent).await?;
+    next_step(&mut b.agent).await?;
+    next_step(&mut b.agent).await?;
+    assert_eq!(b.agent.pool.row(Side::Local, 9)?.stage, Stage::Private);
+    check_group_round_trip(a, b, inputshare_core::Edge::TopRight).await
+}
+
+async fn check_group_round_trip(
+    mut a: Harness,
+    mut b: Harness,
+    edge: inputshare_core::Edge,
+) -> Result<()> {
     let mut keyboard_only = group();
     keyboard_only.members.remove(0);
     assert!(
@@ -662,16 +726,15 @@ async fn group_crosses_and_returns_home_over_quic() -> Result<()> {
             .await
             .is_err()
     );
-    a.agent.command(Command::SetLayout(group())).await?;
+    let mut layout = group();
+    layout.edge = Some(edge);
+    a.agent.command(Command::SetLayout(layout)).await?;
     next_step(&mut b.agent).await?;
     assert_eq!(
         a.agent.snapshot().layout.clone().mirror(),
         b.agent.snapshot().layout
     );
-    assert_eq!(
-        b.agent.snapshot().layout.edge,
-        Some(inputshare_core::Edge::Left)
-    );
+    assert_eq!(b.agent.snapshot().layout.edge, Some(edge.opposite()));
     let (left, left_entry, _left_events) = cursor::Monitor::simulated();
     let (right, right_entry, _right_events) = cursor::Monitor::simulated();
     a.agent.handoff.monitor = Some(left);
@@ -897,6 +960,34 @@ async fn manual_usb_approval_and_receive_only_arm_both_peers() -> Result<()> {
         .break_session(DisconnectCause::Suspend, "Sleep".into(), 11_000)
         .await;
     assert!(a.agent.resume.grant.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_expires_if_peer_keeps_responding_but_never_starts_input() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut a, mut b) = paired_without_approval(root.path()).await?;
+    next_step(&mut a.agent).await?;
+    next_step(&mut b.agent).await?;
+    a.agent.command(once(&[7], false)).await?;
+    unlocked_inventory(&mut a.agent)?;
+    next_step(&mut b.agent).await?;
+    b.agent.command(once(&[], true)).await?;
+    unlocked_inventory(&mut b.agent)?;
+    let PoolPhase::WaitingReady { deadline_ms, .. } = b.agent.resume.pool_phase else {
+        bail!("Expected both approvals");
+    };
+    // Presence traffic alone must not keep partially armed input alive.
+    b.agent.now_override = Some(deadline_ms);
+    b.agent.conn.last_boottime_ms = deadline_ms;
+    b.agent.conn.last_sanity_check_ms = deadline_ms;
+    b.agent.conn.presence_last_recv_ms = Some(deadline_ms);
+    b.agent.tick().await?;
+    assert!(b.agent.link.is_none());
+    assert!(!b.agent.resume.worker_has_access);
+    assert!(b.agent.resume.grant.is_none());
+    assert_eq!(b.agent.resume.pool_phase, PoolPhase::Idle);
+    assert!(b.agent.notice.contains("did not start"));
     Ok(())
 }
 
@@ -1435,8 +1526,11 @@ async fn device_matching_settling_window_and_unplug_collapse() -> Result<()> {
         PoolPhase::Settling { started_ms: 10_000 }
     ));
 
-    // After 5000ms without reappearing, settling ends in NeedsReview.
-    a.agent.now_override = Some(15_100);
+    // Continue ticking while the device settles. A single 5s gap models sleep.
+    a.agent.now_override = Some(14_999);
+    a.agent.tick().await?;
+    assert_eq!(a.agent.resume.input_state, InputState::Preparing);
+    a.agent.now_override = Some(15_000);
     a.agent.tick().await?;
     assert_eq!(a.agent.resume.input_state, InputState::NeedsLocalApproval);
     assert!(!a.agent.resume.needs_review.is_empty());
@@ -1554,7 +1648,8 @@ async fn receive_only_and_permission_direction_mismatch() -> Result<()> {
     assert!(validate_remote_pool_offer(&peer_mouse, true, 0, false).is_err());
     // Local offering mouse + peer receive disabled fails!
     assert!(validate_remote_pool_offer(&[], false, 1, true).is_err());
-    // Both sides offering nothing fails!
+    // Both peers may enable receiving before either selects a device.
+    assert!(validate_remote_pool_offer(&[], true, 0, true).is_ok());
     assert!(validate_remote_pool_offer(&[], false, 0, true).is_err());
     Ok(())
 }

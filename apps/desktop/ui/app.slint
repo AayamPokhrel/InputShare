@@ -212,6 +212,9 @@ export component App inherits Window {
     in property <bool> can-start;
     in property <bool> can-retry;
     in property <bool> can-resume-input;
+    in property <bool> receive-once-available;
+    in property <bool> has-shared-devices;
+    private property <bool> quick-receive: receive-once-available && !(auto-reconnect && remember-login) && !(internet-scope && allow-internet-input);
     in property <bool> can-stop;
     in property <bool> can-switch-to-local;
     in property <bool> can-unlink;
@@ -408,8 +411,7 @@ export component App inherits Window {
                         Computer {
                             name: root.peer-name;
                             live: root.authenticated || root.connected;
-                            caption: root.connected ? "Sharing  ·  " + root.path-label
-                                : root.authenticated ? root.status-label + "  ·  " + root.path-label
+                            caption: root.authenticated ? root.status-label + "  ·  " + root.path-label
                                 : root.paired ? "Paired (" + root.peer-short-id + ")"
                                 : "Not paired";
                         }
@@ -543,9 +545,14 @@ export component App inherits Window {
                                 text: "Retry now";
                                 clicked => { root.action("retry", ""); }
                             }
+                            if root.quick-receive : KeyButton {
+                                text: "Enable receiving once";
+                                primary: true;
+                                clicked => { root.action("receive-once", ""); }
+                            }
                             if root.can-resume-input : KeyButton {
                                 text: root.waiting-for-peer ? "Review changes" : "Review input";
-                                primary: true;
+                                primary: !root.quick-receive;
                                 clicked => { root.resume-input(false); }
                             }
                             if !root.authenticated && !root.connected && !root.can-start && !root.paused : KeyButton {
@@ -575,7 +582,7 @@ export component App inherits Window {
                                 clicked => { root.action("connect", root.address); }
                             }
                         }
-                        if !root.connected : VerticalLayout {
+                        if !root.connected && (!root.authenticated || root.can-resume-input) : VerticalLayout {
                             spacing: 4px;
                             HorizontalLayout {
                                 spacing: 14px;
@@ -596,7 +603,8 @@ export component App inherits Window {
                                 color: root.incoming-request ? Theme.accent : Theme.muted;
                                 font-weight: root.incoming-request ? 600 : 400;
                                 text: root.incoming-request || root.waiting-for-peer ? root.notice
-                                    : "Choose Share below to send devices. To receive only, allow input above. Review and confirm on both computers.";
+                                    : root.quick-receive ? "Enable receiving on both computers to allow peer control for this connection. Then choose Share beside each device."
+                                    : "Choose Share below to send devices. To receive input too, allow it above. Review and confirm on both computers.";
                             }
                         }
                     }
@@ -697,6 +705,7 @@ export component App inherits Window {
                         : root.incoming-request || root.waiting-for-peer ? "Stop cancels input approval on this computer."
                         : root.notice != "" ? root.notice
                         : root.connected && root.handoff != "" ? root.handoff
+                        : root.connected && !root.has-shared-devices ? "All devices are private. Click Share beside a device to make it available to your peer."
                         : root.connected ? "Choose a target for each shared device."
                         : "Input stays on this computer until approved.";
                 }

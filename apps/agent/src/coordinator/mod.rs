@@ -1979,8 +1979,7 @@ impl Agent {
             {
                 "Connected via Tailscale. Confirm local input access over internet.".into()
             } else {
-                "Approval needed here. Select Share or allow receiving, then click Review input."
-                    .into()
+                "Approval needed here. Enable receiving or select devices and review input.".into()
             };
         }
         self.state = self.derive_state();
@@ -2072,7 +2071,7 @@ impl Agent {
 
     fn peer_approval_notice(&self) -> String {
         format!(
-            "Approved here. Open InputShare on {} and click Review input.",
+            "Approved here. Open InputShare on {} and enable receiving or review input.",
             self.peer.as_deref().unwrap_or("the other computer")
         )
     }
@@ -2124,6 +2123,7 @@ impl Agent {
         self.resume.pool_phase = PoolPhase::WaitingReady {
             local_nonce,
             peer_nonce,
+            deadline_ms: self.now_ms() + NEGOTIATE_TIMEOUT_MS,
             offered_ids,
             can_receive,
             peer_devices: validated,
@@ -2135,7 +2135,9 @@ impl Agent {
         })
     }
 
-    fn maybe_activate_pool(&mut self) -> Result<()> {
+    // The first heartbeat can finish arming. Tell desktop subscribers about
+    // that transition without publishing every subsequent heartbeat.
+    fn maybe_activate_pool(&mut self) -> Result<bool> {
         if let PoolPhase::Arming {
             local_armed: true,
             peer_armed: true,
@@ -2155,8 +2157,9 @@ impl Agent {
                 self.send(Control::Layout(self.handoff.layout.clone()))?;
             }
             self.update_cursor();
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn handle_job(&mut self, job: Job) -> Result<()> {
@@ -2816,12 +2819,10 @@ impl Agent {
                     let peer = self.peer.as_deref().unwrap_or("The other computer");
                     self.notice = if devices.is_empty() {
                         format!(
-                            "{peer} is ready to receive. Select Share for a device here, then click Review input."
+                            "{peer} is ready. Enable receiving here or select devices and review input."
                         )
                     } else {
-                        format!(
-                            "{peer} wants to share input. To accept, allow receiving here and click Review input."
-                        )
+                        format!("{peer} wants to share input. To accept, allow receiving here.")
                     };
                 }
                 self.pending_peer_offer = Some((pool_nonce, devices, can_receive));
@@ -2914,8 +2915,7 @@ impl Agent {
                 ensure!(n > self.peer_pulse, "Invalid heartbeat");
                 self.peer_pulse = n;
                 self.send(Control::Pong(n))?;
-                self.maybe_activate_pool()?;
-                return Ok(false);
+                return self.maybe_activate_pool();
             }
             Control::Pong(n) => {
                 ensure!(
@@ -2928,8 +2928,7 @@ impl Agent {
                 ensure!(n > self.last_ack, "Duplicate heartbeat");
                 self.worker.send(Action::Renew(self.fresh(n)?))?;
                 self.last_ack = n;
-                self.maybe_activate_pool()?;
-                return Ok(false);
+                return self.maybe_activate_pool();
             }
             Control::Layout(layout) => {
                 ensure!(
@@ -3384,9 +3383,8 @@ impl Agent {
         }
     }
 
-    pub async fn tick(&mut self) -> Result<bool> {
+    pub async fn tick(&mut self) -> Result<()> {
         let now_ms = self.now_ms();
-        let before = self.snapshot();
 
         // Detect missed suspend notifications via suspend-aware boottime jump.
         let elapsed = now_ms.saturating_sub(self.conn.last_boottime_ms);
@@ -3468,12 +3466,13 @@ impl Agent {
                 }
             }
         }
-        if let PoolPhase::Arming { deadline_ms, .. } = self.resume.pool_phase
+        if let PoolPhase::WaitingReady { deadline_ms, .. } | PoolPhase::Arming { deadline_ms, .. } =
+            self.resume.pool_phase
             && now_ms >= deadline_ms
         {
             self.break_session(
                 DisconnectCause::PeerTimeout,
-                "Timed out arming input pool".into(),
+                "Input did not start in time. Check both computers and try again.".into(),
                 now_ms,
             )
             .await;
@@ -3489,7 +3488,7 @@ impl Agent {
         }
 
         self.reconcile(now_ms).await;
-        Ok(self.snapshot() != before)
+        Ok(())
     }
 }
 
